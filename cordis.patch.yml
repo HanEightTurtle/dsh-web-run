@@ -1,0 +1,22 @@
+# Replaces the official web_fetch tool with web_run while keeping web_search.
+# The official web fetch provider stays mounted but is unused while its
+# model-facing web_fetch tool is disabled. web_run does not implement search.
+- id: tool-web
+  name: '@deepseek-ai/dsh-tool-web'
+  config:
+    search: true
+    fetch: false
+    searchTimeoutMs: 60000
+
+- insert:
+    - id: web-run
+      name: 'dsh-web-run'
+      config:
+        # CDP URL (http://host:port, ws://host/devtools/browser/...) or
+        # Playwright browser-server URL (ws://host:port/...). Empty uses
+        # $DSH_BROWSER_ENDPOINT, then launches a local browser detected by
+        # executable path. Edit this on the plugin page.
+        browserEndpoint: ''
+        # auto, cdp (connectOverCDP) or endpoint (chromium.connect). auto
+        # infers Playwright endpoints from WebSocket URLs outside /devtools/.
+        connectMode: auto

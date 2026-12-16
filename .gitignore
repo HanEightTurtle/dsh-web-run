@@ -1,0 +1,31 @@
+# Dependencies and package output
+node_modules/
+*.tgz
+
+# Local test and tooling output
+.test-home/
+coverage/
+*.log
+npm-debug.log*
+
+# Local credentials and environment
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+.credentials.yaml
+state.json
+
+# Editor/OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Private agent instructions
+AGENTS.md

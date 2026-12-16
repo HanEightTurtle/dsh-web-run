@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:net'
+import { test } from 'node:test'
+import { Config, validateConfig, validateProxy } from '../index.js'
+import { RPC_PATH, registerSettingsRoute } from '../lib/settings-rpc.js'
+import { testProxyConnectivity } from '../lib/proxy-test.js'
+
+function tcpFixture(t, handler) {
+  const sockets = new Set()
+  const server = createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => {})
+    handler?.(socket)
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port
+      t.after(async () => {
+        for (const socket of sockets) socket.destroy()
+        await new Promise((done) => server.close(done))
+      })
+      resolve(port)
+    })
+  })
+}
+
+function settingsHandler() {
+  let handler
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [],
+          configuration: () => [],
+          documentPath: 'profile-patch',
+          edit: async () => {},
+        },
+      })
+    },
+  }
+  registerSettingsRoute(ctx, { config: Config({}), Config, validateConfig, validateProxy })
+  assert.equal(typeof handler, 'function')
+  return handler
+}
+
+const owner = { principal: { kind: 'owner' } }
+
+test('testProxyConnectivity reports a reachable TCP proxy with host, port and latency', async (t) => {
+  let connections = 0
+  const port = await tcpFixture(t, () => { connections++ })
+  const result = await testProxyConnectivity(`http://127.0.0.1:${port}`, { timeoutMs: 1000 })
+  assert.equal(result.reachable, true)
+  assert.equal(result.host, '127.0.0.1')
+  assert.equal(result.port, port)
+  assert.equal(result.scheme, 'http')
+  assert.equal(connections, 1)
+  assert.equal(typeof result.latencyMs, 'number')
+  assert.ok(result.latencyMs >= 0)
+})
+
+test('testProxyConnectivity reports a refused port and an invalid URL as unreachable', async (t) => {
+  const server = createServer()
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  await new Promise((resolve) => server.close(resolve))
+  const refused = await testProxyConnectivity(`http://127.0.0.1:${port}`, { timeoutMs: 1000 })
+  assert.equal(refused.reachable, false)
+  assert.match(refused.message, /refused|ECONNREFUSED/i)
+
+  const invalid = await testProxyConnectivity('not a url', { timeoutMs: 1000 })
+  assert.equal(invalid.reachable, false)
+  assert.match(invalid.message, /valid URL/)
+})
+
+test('testProxyConnectivity rejects non-HTTP(S) proxy schemes', async () => {
+  const result = await testProxyConnectivity('socks5://127.0.0.1:1080', { timeoutMs: 1000 })
+  assert.equal(result.reachable, false)
+  assert.match(result.message, /http:\/\/ or https:\/\//)
+})
+
+test('testProxy RPC checks the candidate proxy from the Host process', async (t) => {
+  const port = await tcpFixture(t)
+  const handler = settingsHandler()
+  const result = await handler('testProxy', { proxy: `http://127.0.0.1:${port}` }, undefined, owner)
+  assert.equal(result.ok, true)
+  assert.equal(result.value.reachable, true)
+  assert.equal(result.value.host, '127.0.0.1')
+  assert.equal(result.value.port, port)
+})
+
+test('testProxy RPC validates proxy strings and requires owner admission', async () => {
+  const handler = settingsHandler()
+  const empty = await handler('testProxy', { proxy: '   ' }, undefined, owner)
+  assert.equal(empty.ok, false)
+  assert.equal(empty.error.code, 'bad-request')
+  assert.match(empty.error.message, /proxy is empty/)
+
+  const invalid = await handler('testProxy', { proxy: 'ftp://proxy.local:21' }, undefined, owner)
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.error.code, 'bad-request')
+  assert.match(invalid.error.message, /proxy must start/)
+
+  const authenticatedSocks = await handler('testProxy', { proxy: 'socks5://u:p@proxy.local:1080' }, undefined, owner)
+  assert.equal(authenticatedSocks.ok, false)
+  assert.match(authenticatedSocks.error.message, /SOCKS proxies are not supported/)
+
+  const wrongShape = await handler('testProxy', { proxy: 42 }, undefined, owner)
+  assert.equal(wrongShape.ok, false)
+  assert.equal(wrongShape.error.code, 'bad-request')
+
+  const denied = await handler('testProxy', { proxy: 'http://127.0.0.1:1' }, undefined, { principal: { kind: 'guest' } })
+  assert.deepEqual(denied, { ok: false, error: { code: 'forbidden', message: 'owner access required', details: {} } })
+
+  const missingPeer = await handler('testProxy', { proxy: 'http://127.0.0.1:1' }, undefined, undefined)
+  assert.deepEqual(missingPeer, { ok: false, error: { code: 'forbidden', message: 'owner access required', details: {} } })
+})
+
+
+test('testBrowser RPC validates its candidate config before launching anything', async () => {
+  const handler = settingsHandler()
+  const missing = await handler('testBrowser', {}, undefined, owner)
+  assert.equal(missing.ok, false)
+  assert.equal(missing.error.code, 'bad-request')
+  const invalid = await handler('testBrowser', { config: { maxBrowserConcurrency: 0 } }, undefined, owner)
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.error.code, 'bad-request')
+  const denied = await handler('testBrowser', { config: Config({}) }, undefined, { principal: { kind: 'guest' } })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.error.code, 'forbidden')
+})
+
+
+test('settings load and save the profile row through the config editor', async () => {
+  const endpoint = 'http://127.0.0.1:9222'
+  let handler
+  let written
+  const edit = async (_entry, change) => {
+    written = change({}, { browserEndpoint: endpoint })
+  }
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
+          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: { browserEndpoint: endpoint }, override: {} }],
+          documentPath: 'profile-patch',
+          edit,
+        },
+      })
+    },
+  }
+  registerSettingsRoute(ctx, { config: Config({ browserEndpoint: endpoint }), Config, validateConfig, validateProxy })
+  const loaded = await handler('load', {}, undefined, owner)
+  assert.equal(loaded.ok, true)
+  assert.equal(loaded.value.config.browserEndpoint, endpoint)
+
+  const saved = await handler('save', { config: { ...loaded.value.config, maxDocuments: 9 }, changes: ['maxDocuments'] }, undefined, owner)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.config.browserEndpoint, endpoint)
+  assert.equal(written.browserEndpoint, endpoint)
+  assert.equal(written.maxDocuments, 9)
+})
+
+test('settings save preserves raw !!js expressions for fields the user did not change', async () => {
+  const expression = { __jsExpr: '`http://user:${process.env.PROXY_PASS}@proxy:8080`' }
+  let handler
+  let written
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
+          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: {}, override: { proxy: expression } }],
+          documentPath: 'profile-patch',
+          edit: async (_entry, change) => {
+            written = change({ proxy: expression, maxDocuments: 4 }, {})
+          },
+        },
+      })
+    },
+  }
+  const evaluated = Config({ proxy: 'http://user:REAL_SECRET@proxy:8080', maxDocuments: 4 })
+  registerSettingsRoute(ctx, { config: evaluated, Config, validateConfig, validateProxy })
+  const loaded = await handler('load', {}, undefined, owner)
+  assert.equal(loaded.value.config.proxy, 'http://user:REAL_SECRET@proxy:8080')
+
+  const saved = await handler('save', {
+    config: { ...loaded.value.config, maxDocuments: 9 },
+    changes: ['maxDocuments'],
+  }, undefined, owner)
+  assert.equal(saved.ok, true)
+  assert.deepEqual(written.proxy, expression)
+  assert.equal(written.maxDocuments, 9)
+  assert.ok(!JSON.stringify(written).includes('REAL_SECRET'))
+})
+
+test('settings save rejects a missing changes list instead of literalizing the whole config', async () => {
+  const handler = settingsHandler()
+  const missing = await handler('save', { config: Config({}) }, undefined, owner)
+  assert.equal(missing.ok, false)
+  assert.equal(missing.error.code, 'bad-request')
+  const unknown = await handler('save', { config: Config({}), changes: ['notAField'] }, undefined, owner)
+  assert.equal(unknown.ok, false)
+  assert.equal(unknown.error.code, 'bad-request')
+})
+
+test('settings reject browserSource local combined with an endpoint and SOCKS proxies', async () => {
+  assert.throws(
+    () => validateConfig(Config({ browserSource: 'local', browserEndpoint: 'http://127.0.0.1:9222' })),
+    /browserSource local conflicts/,
+  )
+  assert.throws(() => Config({ browserEndpoint: 'ws://' }) && validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
+  assert.throws(() => validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
+  assert.throws(() => validateConfig(Config({ launchOptions: { timeout: -1 } })), /launchOptions.timeout/)
+  const handler = settingsHandler()
+  const socks = await handler('testProxy', { proxy: 'socks5h://127.0.0.1:1080' }, undefined, owner)
+  assert.equal(socks.ok, false)
+  assert.match(socks.error.message, /SOCKS proxies are not supported/)
+})

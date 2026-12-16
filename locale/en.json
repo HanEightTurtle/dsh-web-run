@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Web run",
+    "description": "Token-efficient web_run tool: opens pages as static HTTP documents for outline/find/read_range, or as live patchright browser sessions with click/type/press/scroll/back/forward/reload. Disables the official web_fetch tool while keeping web_search, blocks private destinations by default, and bounds document/browser state.",
+    "detail": "docs/DETAIL.md"
+  }
+}

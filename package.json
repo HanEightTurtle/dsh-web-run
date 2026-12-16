@@ -1,0 +1,92 @@
+{
+  "name": "dsh-web-run",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Token-efficient web_run tool for DeepSeek Harness: static HTTP document operations (outline/find/read_range) and live patchright browser sessions with full interaction",
+  "icon": "./assets/icon-180.png",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HanEightTurtle/dsh-web-run.git"
+  },
+  "homepage": "https://github.com/HanEightTurtle/dsh-web-run#readme",
+  "bugs": "https://github.com/HanEightTurtle/dsh-web-run/issues",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "assets/icon-180.png",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node --check lib/browser.js && node --check lib/classify.js && node --check lib/document.js && node --check lib/fetch-utils.js && node --check lib/http-tier.js && node --check lib/policy.js && node --check lib/proxy-bridge.js && node --check lib/proxy-test.js && node --check lib/settings-rpc.js && node --check lib/web-run.js && node scripts/check-manifest.mjs",
+    "test": "node test/run.mjs",
+    "preversion": "npm run check && npm test",
+    "prepublishOnly": "npm run check && npm test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "dependencies": {
+    "@joplin/turndown-plugin-gfm": "^1.0.67",
+    "@mixmark-io/domino": "^2.2.0",
+    "impit": "^0.14.10",
+    "patchright": "~1.62.3",
+    "turndown": "^7.2.4"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-web": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-http-proxy": "0.2.2-rc.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-web": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-http-proxy": {
+      "optional": false
+    }
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "web-run",
+    "web-fetch",
+    "web-browsing",
+    "playwright",
+    "patchright"
+  ]
+}
