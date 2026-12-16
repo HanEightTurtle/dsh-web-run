@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
+import { existsSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
@@ -521,7 +522,11 @@ test('connectOptions.timeout overrides connectTimeoutMs', async () => {
 test('findLocalExecutable only checks existing explicit and system paths', () => {
   assert.equal(findLocalExecutable('/definitely/not/a/browser'), undefined)
   assert.equal(findLocalExecutable(process.execPath), process.execPath)
-  assert.equal(findLocalExecutable(''), undefined)
+  // Empty path uses the first existing system candidate when the host has a
+  // browser installed, and undefined when none exists.
+  const detected = findLocalExecutable('')
+  const expected = localExecutables().find(candidate => existsSync(candidate))
+  assert.equal(detected, expected)
 })
 
 test('resolveEndpoint uses config or environment only, without probing local ports', async () => {
