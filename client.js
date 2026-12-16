@@ -17,7 +17,9 @@ window.__ModuleLoader__.load({
         groupBasic: 'Browser',
         groupAdvanced: 'Advanced options',
         field_browserSource: 'Browser source',
-        hint_browserSource: 'auto uses browserEndpoint or the DSH_BROWSER_ENDPOINT environment and otherwise launches locally; local forces a local launch and ignores endpoint sources; endpoint requires an endpoint.',
+        hint_browserSource: 'auto follows the Auto browser target below; local forces a local launch and ignores endpoint sources; endpoint requires an endpoint. Switching source keeps the other fields so you can switch back without retyping.',
+        field_autoTarget: 'Auto browser target',
+        hint_autoTarget: 'In auto mode, endpoint connects to browserEndpoint or DSH_BROWSER_ENDPOINT and falls back to a local launch when no endpoint is set; local always launches a local browser.',
         field_chromeExecutablePath: 'Local browser path',
         hint_chromeExecutablePath: 'Path to an existing Chrome/Chromium executable. Leave empty to detect a system-installed browser. The plugin never downloads a browser.',
         field_connectMode: 'Connection protocol',
@@ -79,9 +81,11 @@ window.__ModuleLoader__.load({
         hint_connectOptions: 'Extra options passed to connect/connectOverCDP, such as headers or slowMo.',
         field_launchOptions: 'Launch options (JSON object)',
         hint_launchOptions: 'Extra options passed to chromium.launch. A launchOptions.args array is appended to the derived args, which keep the AutomationControlled default.',
-        opt_browserSource_auto: 'auto — configured endpoint or local launch',
+        opt_browserSource_auto: 'auto — follow the auto target below',
         opt_browserSource_local: 'local — always launch a local browser',
         opt_browserSource_endpoint: 'endpoint — connect to a configured browser endpoint',
+        opt_autoTarget_local: 'local — always launch a local browser',
+        opt_autoTarget_endpoint: 'endpoint — connect to an endpoint, else launch locally',
         opt_connectMode_auto: 'auto — infer from endpoint',
         opt_connectMode_cdp: 'cdp — connectOverCDP',
         opt_connectMode_endpoint: 'playwright — chromium.connect',
@@ -111,7 +115,9 @@ window.__ModuleLoader__.load({
         groupBasic: '浏览器',
         groupAdvanced: '高级选项',
         field_browserSource: '浏览器来源',
-        hint_browserSource: 'auto：有 browserEndpoint 或 DSH_BROWSER_ENDPOINT 环境变量端点时连接端点，否则本地启动；local：强制本地启动并忽略端点来源；endpoint：必须提供端点。',
+        hint_browserSource: 'auto：按下面的“自动目标”选择；local：强制本地启动并忽略端点来源；endpoint：必须提供端点。切换来源时会保留另一边的已填内容，切回来无需重填。',
+        field_autoTarget: '自动目标',
+        hint_autoTarget: 'auto 模式下，endpoint：有 browserEndpoint 或 DSH_BROWSER_ENDPOINT 环境变量端点时连接端点，否则回退到本地启动；local：总是本地启动浏览器。',
         field_chromeExecutablePath: '本地浏览器路径',
         hint_chromeExecutablePath: '已安装的 Chrome/Chromium 可执行文件路径。留空探测系统已安装的浏览器。插件不会自动下载浏览器。',
         field_connectMode: '连接协议',
@@ -173,9 +179,11 @@ window.__ModuleLoader__.load({
         hint_connectOptions: '传给 connect/connectOverCDP 的额外选项，例如 headers 或 slowMo。',
         field_launchOptions: '启动选项（JSON 对象）',
         hint_launchOptions: '传给 chromium.launch 的额外选项；launchOptions.args 会追加到派生参数之后，并保留 AutomationControlled 默认参数。',
-        opt_browserSource_auto: 'auto — 使用端点或本地启动',
+        opt_browserSource_auto: 'auto — 按下面的自动目标选择',
         opt_browserSource_local: 'local — 总是本地启动浏览器',
         opt_browserSource_endpoint: 'endpoint — 连接配置的浏览器端点',
+        opt_autoTarget_local: 'local — 总是本地启动浏览器',
+        opt_autoTarget_endpoint: 'endpoint — 有端点连端点，否则本地启动',
         opt_connectMode_auto: 'auto — 按端点自动判断',
         opt_connectMode_cdp: 'cdp — connectOverCDP',
         opt_connectMode_endpoint: 'playwright — chromium.connect',
@@ -203,9 +211,10 @@ window.__ModuleLoader__.load({
 
     const BASIC_FIELDS = [
       { key: 'browserSource', type: 'select', options: ['auto', 'local', 'endpoint'] },
-      { key: 'chromeExecutablePath', type: 'text', when: source => source === 'local' },
-      { key: 'connectMode', type: 'select', options: ['auto', 'cdp', 'endpoint'], when: source => source === 'endpoint' },
-      { key: 'browserEndpoint', type: 'text', when: source => source === 'endpoint' },
+      { key: 'autoTarget', type: 'select', options: ['local', 'endpoint'], when: draft => draft.browserSource === 'auto' },
+      { key: 'chromeExecutablePath', type: 'text', when: draft => effectiveBrowserSource(draft) === 'local' },
+      { key: 'connectMode', type: 'select', options: ['auto', 'cdp', 'endpoint'], when: draft => effectiveBrowserSource(draft) === 'endpoint' },
+      { key: 'browserEndpoint', type: 'text', when: draft => effectiveBrowserSource(draft) === 'endpoint' },
       { key: 'proxy', type: 'text' },
     ]
 
@@ -246,6 +255,11 @@ window.__ModuleLoader__.load({
     ]
 
     const ALL_FIELDS = [...BASIC_FIELDS, ...ADVANCED_FIELDS]
+
+    function effectiveBrowserSource(draft) {
+      if (draft.browserSource === 'auto') return draft.autoTarget === 'local' ? 'local' : 'endpoint'
+      return draft.browserSource === 'local' ? 'local' : 'endpoint'
+    }
 
     const styles = {
       page: {
@@ -367,6 +381,7 @@ window.__ModuleLoader__.load({
       }
       const source = config?.browserSource
       draft.browserSource = source === 'local' || source === 'endpoint' ? source : 'auto'
+      draft.autoTarget = config?.autoTarget === 'local' ? 'local' : 'endpoint'
       return draft
     }
 
@@ -401,12 +416,6 @@ window.__ModuleLoader__.load({
         } else {
           config[field.key] = String(raw ?? '').trim()
         }
-      }
-      if (draft.browserSource === 'local') {
-        config.browserEndpoint = ''
-        config.chromeExecutablePath = String(draft.chromeExecutablePath ?? '').trim()
-      } else if (draft.browserSource === 'endpoint') {
-        config.chromeExecutablePath = ''
       }
       return config
     }
@@ -477,11 +486,10 @@ window.__ModuleLoader__.load({
     }
 
     function renderField(field, draft, disabled, t, update, proxyTest = {}, browserTest = {}) {
-      if (field.when !== undefined && !field.when(draft.browserSource)) return null
+      if (field.when !== undefined && !field.when(draft)) return null
       const isProxy = field.key === 'proxy'
-      const isBrowserSourceField = field.key === 'chromeExecutablePath' || field.key === 'browserEndpoint'
-      // In auto mode neither endpoint row is shown, so put the browser test on the source row.
-      const browserTestField = isBrowserSourceField || (field.key === 'browserSource' && draft.browserSource === 'auto')
+      // The browser test sits on whichever target row is visible (also in auto mode).
+      const browserTestField = field.key === 'chromeExecutablePath' || field.key === 'browserEndpoint'
       let action
       if (isProxy) {
         action = h('button', {
@@ -562,7 +570,11 @@ window.__ModuleLoader__.load({
       }, [])
 
       const update = (key, value) => {
-        const next = draft === null ? null : { ...draft, [key]: value }
+        let next = draft === null ? null : { ...draft, [key]: value }
+        if (next !== null && key === 'browserSource' && value === 'auto'
+          && (draft.browserSource === 'local' || draft.browserSource === 'endpoint')) {
+          next = { ...next, autoTarget: draft.browserSource }
+        }
         draftRef.current = next
         setDraft(next)
         setNotice('')

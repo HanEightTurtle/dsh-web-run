@@ -8,13 +8,17 @@ a live patchright-driven Chromium page:
 - `open`: load a URL. `mode: "http"` stores a static document; `mode: "browser"`
   opens a live interactive page; `mode: "auto"` uses fast impersonated HTTP and
   opens a live browser page when the HTTP result looks like a bot challenge or a
-  client-rendered JavaScript shell.
+  client-rendered JavaScript shell. Optional `lineno` anchors the preview at a
+  line in a long document.
+- `response_length`: `short` (default), `medium` or `long` scales the output
+  budgets for one call without exceeding configured ceilings.
 - `outline`: list headings plus links (HTTP) or visible interactive controls
   with numeric refs (browser).
 - `find` / `read_range`: search the stored document or read a bounded line
   range without returning the whole page.
 - `click`, `type`, `press`, `scroll`, `back`, `forward`, `reload`: operate on a
-  live browser page by control ref, CSS selector, or visible label.
+  live browser page by control ref, CSS selector, or visible label. Results
+  report only heading/control changes when the URL stays the same.
 - `close`: close a document and any live browser page behind it.
 
 Static HTTP documents support `open`, `outline`, `find`, `read_range`, and `close`.
@@ -23,7 +27,11 @@ an error telling the model to reopen the URL with `mode: "browser"` instead of
 pretending to click.
 
 Displayed URLs and Markdown link/image targets redact sensitive query-parameter
-values (for example `password`, `token` and `secret`).
+values (for example `password`, `token` and `secret`). Before HTML is converted
+and bounded, comments and non-content blocks (`script`, `style`, `noscript`,
+`template`, `svg`) are stripped so large page heads do not hide the visible
+content; live page snapshots retry when a client-side redirect replaces the
+document mid-read.
 
 Search is deliberately not part of `web_run`: use the official `web_search` to
 discover URLs, then `web_run` to open them. The bundle's `cordis.patch.yml`
@@ -118,7 +126,10 @@ afterwards for tag-driven releases.
 ## Configuration
 
 The basic form configures browser source (`auto`, `local`, or `endpoint`),
-local executable path or endpoint, connection protocol and HTTP(S) proxy.
+an auto target (`local` or `endpoint`) when source is `auto`, local executable
+path or endpoint, connection protocol and HTTP(S) proxy. Source and target
+fields share a draft, so switching between sources keeps the other source’s
+already-filled values.
 User-Agent, headless mode, Chromium sandbox, navigation
 condition, timeouts, limits, launch arguments, document/action bounds,
 destination policy and the advanced JSON fields live under **Advanced

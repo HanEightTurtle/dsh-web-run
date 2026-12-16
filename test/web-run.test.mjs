@@ -29,6 +29,20 @@ async function htmlFixture(t) {
       response.end('<html><body><h1>Links</h1><a href="/' + 'x'.repeat(32000) + '">' + 'L'.repeat(200) + '</a></body></html>')
     } else if (pathname === '/secretlink') {
       response.end('<html><body><h1>Secret link</h1><a href="/next?token=TOPSECRET&author=alice">Next</a></body></html>')
+    } else if (pathname === '/scripthead') {
+      response.end('<html><head><title>Large head</title><script>var pad = "' + 'x'.repeat(5000) + '";</script></head>'
+        + '<body><h1>Visible main</h1><p>Body survives.</p></body></html>')
+    } else if (pathname === '/empty') {
+      response.end('<html><head><title>Empty</title></head><body></body></html>')
+    } else if (pathname === '/verylong') {
+      response.end('<html><head><title>Long line</title></head><body><p>' + 'A'.repeat(1997) + '</p><p>Second line</p></body></html>')
+    } else if (pathname === '/many') {
+      let body = '<html><head><title>Many headings</title></head><body>'
+      for (let i = 1; i <= 30; i++) {
+        body += `<h2>Heading ${i}</h2><p>Paragraph ${i} with <a href="/link/${i}">Link ${i}</a> and filler text.</p>`
+      }
+      body += '</body></html>'
+      response.end(body)
     } else {
       response.writeHead(404).end('<h1>missing</h1>')
     }
@@ -125,6 +139,518 @@ test('auto mode keeps ordinary pages on HTTP and escalates likely shells to a li
   assert.equal(fake.record.opens, 1)
 })
 
+test('HTTP HTML caps strip a large script head instead of hiding the body', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig({ maxBodyChars: 300 }), {})
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/scripthead', mode: 'http' })
+  assert.match(opened, /\(http, HTTP 200\)/)
+  assert.doesNotMatch(opened, /\(truncated\)/)
+  assert.match(opened, /Visible main/)
+  const id = docIdFrom(opened)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id: id, start: 1, end: 20 })
+  assert.match(range, /Body survives/)
+})
+
+test('auto mode reports a live-session capacity error without claiming an unresolved shell', async t => {
+  const origin = await htmlFixture(t)
+  const browser = {
+    async openLive() {
+      return { ok: false, reason: 'maximum of 4 live browser pages is open; close one with action "close" before opening another' }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/shell', mode: 'auto' }),
+    error => /web_run browser failed: maximum of 4 live browser pages is open/.test(error.message)
+      && !/unresolved JavaScript shell/.test(error.message),
+  )
+})
+
+test('browser snapshots recover when a client-side navigation replaces the document', async t => {
+  let currentUrl = 'http://127.0.0.1/old'
+  let html = '<html><head><title>Old shell</title></head><body><div id="app">loading</div><script src="/app.js"></script></body></html>'
+  let snapshotCalls = 0
+  let outlineRace = false
+  const session = {
+    page: {
+      url() { return currentUrl },
+      async content() { return html },
+      async evaluate() {
+        snapshotCalls += 1
+        if (snapshotCalls === 1) {
+          currentUrl = 'http://127.0.0.1/new'
+          throw new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation')
+        }
+        if (outlineRace) {
+          outlineRace = false
+          currentUrl = 'http://127.0.0.1/newer'
+          html = '<html><head><title>Newer page</title></head><body><h1>Second navigation</h1></body></html>'
+          throw new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation')
+        }
+        if (currentUrl.endsWith('/newer')) return { title: 'Newer page', controls: [] }
+        return { title: 'Final page', controls: [{ ref: 1, tag: 'button', label: 'Go' }] }
+      },
+      async waitForLoadState() {},
+      async waitForTimeout() {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) {
+      return { ok: true, status: 200, url, headers: {}, html, truncated: false, timedOut: false, session }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig({ maxLiveSessions: 1 }), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/old', mode: 'browser' })
+  assert.match(opened, /http:\/\/127\.0\.0\.1\/new\b/)
+  assert.match(opened, /Title: Final page/)
+  assert.match(opened, /\[1\] button "Go"/)
+  const id = docIdFrom(opened)
+  outlineRace = true
+  const outline = await runtime.execute(undefined, { action: 'outline', doc_id: id })
+  assert.match(outline, /http:\/\/127\.0\.0\.1\/newer\b/)
+  assert.match(outline, /Title: Newer page/)
+  assert.match(outline, /Second navigation/)
+})
+
+test('response_length scales output budgets without exceeding configured ceilings', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig(), {})
+  t.after(() => runtime.dispose())
+
+  const shortOpen = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http' })
+  assert.match(shortOpen, /more headings/)
+  assert.match(shortOpen, /\.\.\. 22 more links/)
+  const id = docIdFrom(shortOpen)
+
+  const longOpen = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'long' })
+  assert.doesNotMatch(longOpen, /more headings/)
+  assert.match(longOpen, /Heading 30/)
+  assert.match(longOpen, /Link 30/)
+  assert.doesNotMatch(longOpen, /more links/)
+
+  const shortFind = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'Heading', response_length: 'short' })
+  assert.match(shortFind, /Showing the first 10 matching lines; 20 more matching lines/)
+  const longFind = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'Heading', response_length: 'long' })
+  assert.match(longFind, /Showing the first 20 matching lines; 10 more matching lines/)
+
+  const longRead = await runtime.execute(undefined, { action: 'read_range', doc_id: id, response_length: 'long' })
+  const shortRead = await runtime.execute(undefined, { action: 'read_range', doc_id: id, response_length: 'short' })
+  assert.ok(shortRead.length < longRead.length)
+  assert.match(shortRead, /Read doc_id=d\d+ lines 1-30 of 119/)
+  assert.match(shortRead, /continue with start=31/)
+
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'outline', doc_id: id, response_length: 'huge' }),
+    /response_length must be one of short, medium, long/,
+  )
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'outline', doc_id: id, response_length: null }),
+    /response_length must be one of short, medium, long/,
+  )
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'outline', doc_id: id, lineno: 2 }),
+    /lineno is only valid for action "open"/,
+  )
+
+  const mediumOpen = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'medium' })
+  assert.match(mediumOpen, /\.\.\. 6 more headings/)
+  assert.match(mediumOpen, /\.\.\. 12 more links/)
+
+  const fenced = new WebRunRuntime(ctx, localConfig({
+    maxOutlineItems: 6,
+    maxLinks: 5,
+    maxControls: 3,
+    maxRangeLines: 4,
+    maxRangeChars: 500,
+    maxFindMatches: 3,
+    findContextChars: 20,
+    openPreviewLines: 3,
+    openPreviewChars: 100,
+  }), {})
+  t.after(() => fenced.dispose())
+  const capped = await fenced.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'long' })
+  assert.match(capped, /\.\.\. 24 more headings/)
+  assert.match(capped, /\.\.\. 25 more links/)
+  const cappedId = docIdFrom(capped)
+  const cappedFind = await fenced.execute(undefined, { action: 'find', doc_id: cappedId, pattern: 'Heading', response_length: 'long' })
+  assert.match(cappedFind, /Showing the first 3 matching lines; 27 more matching lines/)
+  const cappedShort = await fenced.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'short' })
+  assert.match(cappedShort, /\.\.\. 24 more headings/)
+  assert.match(cappedShort, /\.\.\. 25 more links/)
+  const cappedMedium = await fenced.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'medium' })
+  assert.match(cappedMedium, /\.\.\. 24 more headings/)
+  assert.match(cappedMedium, /\.\.\. 25 more links/)
+})
+
+test('open lineno anchors the preview and validates bounds', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig(), {})
+  t.after(() => runtime.dispose())
+
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: 23 })
+  assert.match(opened, /Preview \(from line 23;/)
+  assert.match(opened, /23  Paragraph 6/)
+  assert.doesNotMatch(opened, /20  /)
+
+  const full = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http' })
+  const lines = Number(/Size: (\d+) lines/.exec(full)[1])
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: lines + 1 }),
+    /lineno \d+ is past the end of document/,
+  )
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: 0 }),
+    /lineno must be a positive line number/,
+  )
+  assert.equal(runtime.anonymous.docs.size, 2)
+
+  const empty = await runtime.execute(undefined, { action: 'open', url: origin + '/empty', mode: 'http' })
+  assert.match(empty, /\(empty document\)/)
+
+  const capacity = new WebRunRuntime(ctx, localConfig({ maxDocuments: 1 }), {})
+  t.after(() => capacity.dispose())
+  const kept = await capacity.execute(undefined, { action: 'open', url: origin + '/article', mode: 'http' })
+  const keptId = docIdFrom(kept)
+  await assert.rejects(
+    capacity.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: 1000 }),
+    /lineno 1000 is past the end of document/,
+  )
+  assert.equal(capacity.anonymous.docs.size, 1)
+  const stillThere = await capacity.execute(undefined, { action: 'find', doc_id: keptId, pattern: 'needle' })
+  assert.match(stillThere, /Found 1 match/)
+})
+
+test('find and read_range respect exact character ceilings with usable continuation', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig({ findContextChars: 5, maxRangeChars: 2000, actionSettleMs: 0 }), {})
+  t.after(() => runtime.dispose())
+
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/verylong', mode: 'http' })
+  const id = docIdFrom(opened)
+
+  const found = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'AAAA', response_length: 'long' })
+  const snippet = /L\d+: (.*?)(?: \(\d+ matches\))?$/m.exec(found)[1]
+  assert.ok(snippet.length <= 5, `snippet length ${snippet.length}: ${snippet}`)
+
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id: id, response_length: 'short' })
+  const reported = Number(/(\d+) chars requested/.exec(range)[1])
+  assert.ok(reported <= 2000, `reported chars ${reported}`)
+  assert.match(range, /Continue with start=2\./)
+  assert.doesNotMatch(range, /char_offset=0/)
+
+  const tiny = new WebRunRuntime(ctx, localConfig({ maxRangeChars: 2 }), {})
+  t.after(() => tiny.dispose())
+  const tinyOpened = await tiny.execute(undefined, { action: 'open', url: origin + '/verylong', mode: 'http' })
+  await assert.rejects(
+    tiny.execute(undefined, { action: 'read_range', doc_id: docIdFrom(tinyOpened), response_length: 'long' }),
+    /read_range character budget \(2\) is too small/,
+  )
+})
+
+test('invalid browser lineno does not evict an existing doc or leak its live session', async t => {
+  const origin = await htmlFixture(t)
+  const fake = liveBrowserFixture()
+  const runtime = new WebRunRuntime(ctx, localConfig({ maxDocuments: 1 }), { browser: fake.tier })
+  t.after(() => runtime.dispose())
+  const first = await runtime.execute(undefined, { action: 'open', url: origin + '/app', mode: 'browser' })
+  const id = docIdFrom(first)
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/app?2', mode: 'browser', lineno: 999 }),
+    /lineno 999 is past the end of document/,
+  )
+  assert.equal(fake.record.closes, 1)
+  assert.equal(runtime.anonymous.docs.size, 1)
+  const stillLive = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  assert.match(stillLive, /Action click completed/)
+})
+
+test('browser action output reports control and heading changes', async t => {
+  const origin = await htmlFixture(t)
+  const fake = liveBrowserFixture()
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser: fake.tier })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+
+  const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  assert.match(clicked, /Heading changes:/)
+  assert.match(clicked, /Clicked title/)
+  assert.match(clicked, /Controls: unchanged/)
+  assert.match(clicked, /Previous control refs remain valid/)
+  assert.doesNotMatch(clicked, /Use only refs shown/)
+  assert.doesNotMatch(clicked, /Controls:\n\[1\] button "Go"/)
+
+  const typed = await runtime.execute(undefined, { action: 'type', doc_id: id, ref: 2, text: 'hello' })
+  assert.match(typed, /Control changes/)
+  assert.match(typed, /~ \[2\] input \(text\) "Search" value="hello"/)
+})
+
+test('browser action deltas detect reordered identical controls and duplicate heading removal', async t => {
+  let state = '<html><head><title>Dup</title></head><body><h2>Dup</h2><p>x</p><h2>Dup</h2><button>Choose</button><button>Choose</button></body></html>'
+  let reordered = false
+  const controls = () => reordered
+    ? [{ ref: 1, uid: 'c2', tag: 'button', label: 'Choose' }, { ref: 2, uid: 'c1', tag: 'button', label: 'Choose' }]
+    : [{ ref: 1, uid: 'c1', tag: 'button', label: 'Choose' }, { ref: 2, uid: 'c2', tag: 'button', label: 'Choose' }]
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/app',
+      content: async () => state,
+      evaluate: async (fn) => {
+        if (fn?.name === 'extractControlsInPage') return { title: 'Dup', controls: controls(), readyState: 'complete' }
+        return undefined
+      },
+      locator: () => ({
+        first() { return this },
+        async count() { return 1 },
+        async click() {
+          reordered = true
+          state = '<html><head><title>Dup</title></head><body><h2>Dup</h2><p>x</p><button>Choose</button><button>Choose</button></body></html>'
+        },
+        async fill() {},
+        async press() {},
+      }),
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+  const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  assert.match(clicked, /Heading changes:/)
+  assert.match(clicked, /- ## Dup/)
+  assert.doesNotMatch(clicked, /Controls: unchanged/)
+  assert.match(clicked, /~ \[2->1\] button "Choose"/)
+  assert.match(clicked, /~ \[1->2\] button "Choose"/)
+  assert.match(clicked, /use only refs shown in this latest result/i)
+})
+
+test('browser action deltas bound large change lists and point to outline', async t => {
+  let changed = false
+  const makeControls = (prefix) => Array.from({ length: 40 }, (_, index) => ({
+    ref: index + 1,
+    uid: `c${index + 1}`,
+    tag: 'button',
+    label: `${prefix}${index + 1}`,
+  }))
+  const makeHtml = (prefix) => {
+    const headings = Array.from({ length: 30 }, (_, index) => `<h2>${prefix}${index + 1}</h2>`).join('')
+    return `<html><head><title>Many</title></head><body>${headings}</body></html>`
+  }
+  let state = makeHtml('Old')
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/app',
+      content: async () => state,
+      evaluate: async (fn) => {
+        if (fn?.name === 'extractControlsInPage') return { title: 'Many', controls: changed ? makeControls('New') : makeControls('Old'), readyState: 'complete' }
+        return undefined
+      },
+      locator: () => ({
+        first() { return this },
+        async count() { return 1 },
+        async click() { changed = true; state = makeHtml('New') },
+        async fill() {},
+        async press() {},
+      }),
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+  const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  assert.match(clicked, /more heading changes; call outline with response_length: "long" for the full list/)
+  assert.match(clicked, /more control changes; call outline with response_length: "long" for the full list/)
+  assert.ok(clicked.length < 5000, `delta output too large: ${clicked.length}`)
+  assert.doesNotMatch(clicked, /\+ ## New30/)
+})
+
+test('browser open rejects a snapshot whose URL keeps changing and closes the page', async t => {
+  let flip = false
+  let closed = 0
+  const session = {
+    page: {
+      url: () => { flip = !flip; return flip ? 'http://127.0.0.1/a' : 'http://127.0.0.1/b' },
+      content: async () => '<html><head><title>Page</title></head><body><h1>Body</h1></body></html>',
+      evaluate: async (fn) => fn?.name === 'extractControlsInPage' ? { title: 'Page', controls: [], readyState: 'complete' } : undefined,
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() { closed += 1 },
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: '', truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/a', mode: 'browser' }),
+    /kept navigating while taking a snapshot/,
+  )
+  assert.equal(closed, 1)
+  assert.equal(runtime.anonymous.docs.size, 0)
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/a', mode: 'browser', lineno: 99 }),
+    /kept navigating while taking a snapshot/,
+  )
+})
+
+test('reloading a same-URL page with a new document token does not report unchanged controls', async t => {
+  let token = 'doc1'
+  let state = '<html><head><title>Rows</title></head><body><p>Alpha</p><p>Beta</p></body></html>'
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/app',
+      content: async () => state,
+      evaluate: async (fn) => {
+        if (fn?.name === 'extractControlsInPage') {
+          return {
+            title: 'Rows',
+            docToken: token,
+            href: 'http://127.0.0.1/app',
+            readyState: 'complete',
+            controls: [
+              { ref: 1, uid: `${token}:c1`, tag: 'button', label: 'Choose' },
+              { ref: 2, uid: `${token}:c2`, tag: 'button', label: 'Choose' },
+            ],
+          }
+        }
+        if (fn?.name === 'readDocumentMarkerInPage') return { token, href: 'http://127.0.0.1/app', readyState: 'complete' }
+        return undefined
+      },
+      async reload() {
+        token = 'doc2'
+        state = '<html><head><title>Rows</title></head><body><p>Gamma</p><p>Delta</p></body></html>'
+      },
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+  const reloaded = await runtime.execute(undefined, { action: 'reload', doc_id: id })
+  assert.match(reloaded, /Controls:/)
+  assert.match(reloaded, /\[1\] button "Choose"/)
+  assert.doesNotMatch(reloaded, /Controls: unchanged/)
+})
+
+test('same-URL document replacement during snapshot extraction is retried or rejected', async t => {
+  let token = 'doc1'
+  let extraction = 0
+  let state = '<html><head><title>Title 1</title></head><body><h1>Body 1</h1></body></html>'
+  const session = {
+    nav: { seq: 1, response: null, status: 200, headers: {}, pending: Promise.resolve() },
+    page: {
+      url: () => 'http://127.0.0.1/app',
+      content: async () => state,
+      evaluate: async (fn) => {
+        if (fn?.name === 'readDocumentMarkerInPage') return { token, href: 'http://127.0.0.1/app', readyState: 'complete' }
+        if (fn?.name === 'extractControlsInPage') {
+          extraction += 1
+          // First snapshot after click: replace the document mid-extraction.
+          if (extraction === 2) {
+            token = 'doc2'
+            session.nav.seq = 2
+            state = '<html><head><title>Title 2</title></head><body><h1>Body 2</h1></body></html>'
+          }
+          if (token === 'doc2') {
+            return { title: 'Title 2', docToken: 'doc2', href: 'http://127.0.0.1/app', readyState: 'complete', controls: [{ ref: 1, uid: 'doc2:c1', tag: 'button', label: 'Button 2' }] }
+          }
+          return { title: 'Title 1', docToken: 'doc1', href: 'http://127.0.0.1/app', readyState: 'complete', controls: [{ ref: 1, uid: 'doc1:c1', tag: 'button', label: 'Button 1' }] }
+        }
+        return undefined
+      },
+      locator: () => ({
+        first() { return this },
+        async count() { return 1 },
+        async click() {},
+        async fill() {},
+        async press() {},
+      }),
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+  const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  assert.match(clicked, /Title 2/)
+  assert.match(clicked, /Body 2/)
+  assert.doesNotMatch(clicked, /Body 1(?![^]*Body 2)/)
+  assert.match(clicked, /Button 2/)
+})
+
+test('stable pages with text-fragment directives are accepted as coherent snapshots', async t => {
+  const driverUrl = 'http://127.0.0.1/app#:~:text=Alpha'
+  const markerUrl = 'http://127.0.0.1/app'
+  const session = {
+    nav: { seq: 1, response: null, status: 200, headers: {}, pending: Promise.resolve() },
+    page: {
+      url: () => driverUrl,
+      content: async () => '<html><head><title>Directive</title></head><body><p>Alpha</p></body></html>',
+      evaluate: async (fn) => {
+        if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok1', href: markerUrl, readyState: 'complete' }
+        if (fn?.name === 'extractControlsInPage') return { title: 'Directive', docToken: 'tok1', href: markerUrl, readyState: 'complete', controls: [] }
+        return undefined
+      },
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url: driverUrl, headers: {}, html: '', truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: driverUrl, mode: 'browser' })
+  assert.match(opened, /Title: Directive/)
+  assert.match(opened, /Alpha/)
+})
+
 test('browser mode opens a live page with controls and supports interaction', async t => {
   const origin = await htmlFixture(t)
   const fake = liveBrowserFixture()
@@ -210,6 +736,7 @@ test('history actions accept a timeout only after the page navigated', async t =
   assert.match(back, /Action back completed/)
   assert.match(back, /Previous page/)
   assert.match(back, /\/previous/)
+  assert.match(back, /Controls:\n\[1\] button "Go"/)
   assert.equal(fake.record.loadStateWaits, 0)
 
   fake.record.forwardTimeout = 'stuck'
@@ -407,10 +934,15 @@ test('plugin apply registers web_run, prompt guidance and validates config', asy
   apply(harness, Config({}))
   assert.equal(registered.length, 1)
   assert.equal(registered[0].name, 'web_run')
+  assert.deepEqual(registered[0].parameters.properties.response_length.enum, ['short', 'medium', 'long'])
+  assert.equal(registered[0].parameters.properties.lineno.type, 'integer')
+  assert.match(registered[0].description, /response_length/)
   assert.equal(sections.length, 1)
   assert.equal(sections[0].name, 'tool:web_run')
   assert.match(sections[0].text({}), /web_search/)
   assert.match(sections[0].text({}), /mode: "browser"/)
+  assert.match(sections[0].text({}), /response_length defaults to "short"/)
+  assert.match(sections[0].text({}), /changes since the previous snapshot/)
   assert.equal(typeof harness.cleanup, 'function')
   await harness.cleanup()
   disposed = true
@@ -500,8 +1032,8 @@ function liveBrowserFixture() {
           return locatorFor('label')
         },
         async evaluate(fn, ...args) {
-          if (typeof fn === 'function' && String(fn).includes('document.readyState')) return record.readyState
           if (fn?.name === 'extractControlsInPage') return { title: 'App fixture', controls: controls() }
+          if (typeof fn === 'function' && String(fn).includes('document.readyState')) return record.readyState
           if (fn?.name === 'findLabelTargetInPage') {
             const query = args[0]
             record.labelQueries.push(query)
@@ -774,14 +1306,25 @@ test('outline refreshes a live browser snapshot and updates refs', async () => {
   await runtime.dispose()
 })
 
-test('live navigation into a challenge page is rejected after reload', async () => {
-  let state = '<html><body><h1>Normal</h1></body></html>'
+test('live navigation into a challenge page is rejected without committing or leaving refs actionable', async t => {
+  let state = '<html><body><h1>Normal</h1><button>Old button</button></body></html>'
   let nav = { seq: 1, status: 200, headers: { 'content-type': 'text/html' }, url: 'http://127.0.0.1/app' }
+  let closed = 0
+  let clicks = 0
   const session = {
     page: {
       url: () => nav.url,
       content: async () => state,
-      evaluate: async () => ({ title: '', controls: [] }),
+      evaluate: async () => state.includes('Normal') ? { title: '', controls: [{ ref: 1, tag: 'button', label: 'Old button' }] } : { title: '', controls: [{ ref: 1, tag: 'button', label: 'New button' }] },
+      locator() {
+        return {
+          first() { return this },
+          async count() { return 1 },
+          async click() { clicks += 1 },
+          async fill() {},
+          async press() {},
+        }
+      },
       async reload() {
         state = '<html><head><title>Just a moment</title></head><body>Checking your browser</body></html>'
         nav = { seq: 2, status: 403, headers: { 'content-type': 'text/html' }, url: 'http://127.0.0.1/app' }
@@ -791,17 +1334,24 @@ test('live navigation into a challenge page is rejected after reload', async () 
     },
     blocked: { reason: undefined, code: undefined },
     lastNavigation: async () => nav,
-    async close() {},
+    async close() { closed += 1 },
   }
   const fakeBrowser = {
     async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
     async dispose() {},
   }
   const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0 }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
   const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
   const id = docIdFrom(opened)
   await assert.rejects(runtime.execute(undefined, { action: 'reload', doc_id: id }), /anti-bot challenge/)
-  await runtime.dispose()
+  assert.equal(closed, 1)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id: id })
+  assert.match(range, /Normal/)
+  assert.doesNotMatch(range, /Checking your browser|Just a moment/)
+  await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 }), /no live browser page/)
+  assert.equal(clicks, 0)
+  await assert.rejects(runtime.execute(undefined, { action: 'outline', doc_id: id }), /no live browser page/)
 })
 
 test('tools/change installs the web_fetch restriction when a later preset introduces it', async () => {
@@ -864,4 +1414,6 @@ test('output fields are bounded even for very long links and notice precedes pag
   const outline = await runtime.execute(undefined, { action: 'outline', doc_id: docIdFrom(opened) })
   assert.ok(outline.indexOf('External web content follows') >= 0)
   assert.ok(outline.indexOf('External web content follows') < outline.indexOf('Outline:'))
+  const hugePattern = await runtime.execute(undefined, { action: 'find', doc_id: docIdFrom(opened), pattern: 'z'.repeat(5000) })
+  assert.ok(hugePattern.length < 1000, `huge find pattern output ${hugePattern.length}`)
 })

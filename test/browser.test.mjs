@@ -57,17 +57,21 @@ function fakeDriver(options = {}) {
                 status: () => options.status ?? 200,
                 async headers() { return { 'content-type': 'text/html', ...(options.headers ?? {}) } },
               }
+              const emitResponse = (entry) => {
+                const candidate = {
+                  request: () => ({ isNavigationRequest: () => true }),
+                  frame: () => page.mainFrame(),
+                  status: () => entry.status,
+                  headers: async () => ({ 'content-type': 'text/html', ...(entry.headers ?? {}) }),
+                }
+                for (const handler of responseHandlers) handler(candidate)
+              }
+              if (Array.isArray(options.afterGotoResponses)) {
+                for (const entry of options.afterGotoResponses) emitResponse(entry)
+              }
               if (options.gotoTimeout === true) {
                 const entries = options.timeoutResponses ?? [{ status: options.status ?? 200, headers: options.headers }]
-                for (const entry of entries) {
-                  const candidate = {
-                    request: () => ({ isNavigationRequest: () => true }),
-                    frame: () => page.mainFrame(),
-                    status: () => entry.status,
-                    headers: async () => ({ 'content-type': 'text/html', ...(entry.headers ?? {}) }),
-                  }
-                  for (const handler of responseHandlers) handler(candidate)
-                }
+                for (const entry of entries) emitResponse(entry)
                 const error = new Error('page.goto: Timeout 30000ms exceeded.')
                 error.name = 'TimeoutError'
                 throw error
@@ -405,6 +409,27 @@ test('an endpoint config connects with playwright chromium.connect and passes co
     slowMo: 5,
   })
   assert.equal(tier.mode, 'endpoint ws://browser.local:3000')
+  await tier.dispose()
+})
+
+test('openLive keeps the latest main-frame response when a post-load navigation occurs', async () => {
+  const fake = fakeDriver({
+    status: 200,
+    afterGotoResponses: [{ status: 403, headers: { 'content-type': 'text/html' } }],
+  })
+  const tier = new BrowserTier(ctx, Config({
+    browserEndpoint: 'ws://browser.local:3000/playwright',
+    connectMode: 'endpoint',
+  }), {
+    driver: async () => fake.module,
+  })
+  const opened = await tier.openLive('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.status, 403)
+  assert.equal(opened.headers['content-type'], 'text/html')
+  const nav = await opened.session.lastNavigation()
+  assert.equal(nav.status, 403)
+  await opened.session.close()
   await tier.dispose()
 })
 
@@ -1032,6 +1057,13 @@ test('resolveEndpoint local source ignores environment endpoints', async () => {
   process.env.DSH_BROWSER_ENDPOINT = 'ws://env.example:3000/playwright'
   try {
     assert.equal(await resolveEndpoint({ ...baseConfig, browserSource: 'local' }), undefined)
+    assert.equal(await resolveEndpoint({
+      ...baseConfig,
+      browserSource: 'local',
+      browserEndpoint: 'ws://config.example:3000/playwright',
+    }), undefined)
+    assert.equal(await resolveEndpoint({ ...baseConfig, browserSource: 'auto' }), 'ws://env.example:3000/playwright')
+    assert.equal(await resolveEndpoint({ ...baseConfig, browserSource: 'auto', autoTarget: 'local' }), undefined)
     assert.equal(await resolveEndpoint({ ...baseConfig, browserSource: 'endpoint' }), 'ws://env.example:3000/playwright')
   } finally {
     if (saved === undefined) delete process.env.DSH_BROWSER_ENDPOINT

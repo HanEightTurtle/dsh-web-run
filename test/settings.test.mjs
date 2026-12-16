@@ -214,10 +214,16 @@ test('settings save rejects a missing changes list instead of literalizing the w
   assert.equal(unknown.error.code, 'bad-request')
 })
 
-test('settings reject browserSource local combined with an endpoint and SOCKS proxies', async () => {
+test('settings keep source fields when switching and reject invalid endpoints or SOCKS proxies', async () => {
+  assert.doesNotThrow(() => validateConfig(Config({
+    browserSource: 'local',
+    browserEndpoint: 'http://127.0.0.1:9222',
+    chromeExecutablePath: '/usr/bin/chromium',
+    autoTarget: 'local',
+  })))
   assert.throws(
-    () => validateConfig(Config({ browserSource: 'local', browserEndpoint: 'http://127.0.0.1:9222' })),
-    /browserSource local conflicts/,
+    () => validateConfig({ ...Config({}), autoTarget: 'invalid' }),
+    /autoTarget must be one of local, endpoint/,
   )
   assert.throws(() => Config({ browserEndpoint: 'ws://' }) && validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
   assert.throws(() => validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
@@ -226,4 +232,45 @@ test('settings reject browserSource local combined with an endpoint and SOCKS pr
   const socks = await handler('testProxy', { proxy: 'socks5h://127.0.0.1:1080' }, undefined, owner)
   assert.equal(socks.ok, false)
   assert.match(socks.error.message, /SOCKS proxies are not supported/)
+})
+
+test('settings save keeps the other source fields when browserSource changes', async () => {
+  const endpoint = 'ws://127.0.0.1:3000/chromium/playwright'
+  let handler
+  let written
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
+          configuration: () => [{
+            entry: { options: { id: 'web-run' } },
+            inherited: { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
+            override: {},
+          }],
+          documentPath: 'profile-patch',
+          edit: async (_entry, change) => {
+            written = change(
+              { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
+              { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
+            )
+          },
+        },
+      })
+    },
+  }
+  const initial = Config({ browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' })
+  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
+  const config = { ...initial, browserSource: 'local', autoTarget: 'local' }
+  const saved = await handler('save', { config, changes: ['browserSource', 'autoTarget'] }, undefined, owner)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.config.browserSource, 'local')
+  assert.equal(saved.value.config.autoTarget, 'local')
+  assert.equal(saved.value.config.browserEndpoint, endpoint)
+  assert.equal(saved.value.config.chromeExecutablePath, '/usr/bin/chromium')
+  assert.equal(written.browserEndpoint, endpoint)
+  assert.equal(written.chromeExecutablePath, '/usr/bin/chromium')
 })

@@ -9,6 +9,8 @@ import {
   validateFetchDestination,
   isBlockedAddress,
   truncateHtml,
+  stripNonContentHtml,
+  prepareHtmlForConversion,
 } from '../lib/policy.js'
 import {
   escalationReason,
@@ -270,6 +272,80 @@ test('truncateHtml cuts before a trailing tag close and keeps raw-text blocks cl
   assert.match(cut.text, /<\/script>$/)
 })
 
+test('stripNonContentHtml removes comments and non-content blocks while preserving visible content', () => {
+  const html = '<html><head><title>Title</title><style>p{color:red}</style>'
+    + '<script>const x = "<div>not content</div>"</script></head><body>'
+    + '<!-- hidden comment --><h1>Visible</h1><svg><text>icon</text></svg>'
+    + '<noscript>enable js</noscript><template><p>tpl</p></template>'
+    + '<p>Body text</p></body></html>'
+  const stripped = stripNonContentHtml(html)
+  assert.match(stripped, /<title>Title<\/title>/)
+  assert.match(stripped, /<h1>Visible<\/h1>/)
+  assert.match(stripped, /<p>Body text<\/p>/)
+  assert.doesNotMatch(stripped, /color:red|not content|hidden comment|icon|enable js|tpl/)
+})
+
+test('stripNonContentHtml respects raw-text, RCDATA and nested template semantics', () => {
+  const title = stripNonContentHtml('<title>Using <script> on a page</title><body><p>Visible body</p></body>')
+  assert.match(title, /Using <script> on a page/)
+  assert.match(title, /Visible body/)
+
+  const scriptTemplate = stripNonContentHtml('<script>var x = "<template>hidden</template>"</script><body><p>Visible body</p></body>')
+  assert.match(scriptTemplate, /Visible body/)
+  assert.doesNotMatch(scriptTemplate, /hidden/)
+
+  const nested = stripNonContentHtml('<template><script>var x = "</template>"</script><p>Hidden</p></template><body><p>Visible body</p></body>')
+  assert.match(nested, /Visible body/)
+  assert.doesNotMatch(nested, /Hidden/)
+
+  const textarea = stripNonContentHtml('<textarea><template>shown</template></textarea><body><p>Visible body</p></body>')
+  assert.match(textarea, /<template>shown<\/template>/)
+  assert.match(textarea, /Visible body/)
+
+  const unicode = stripNonContentHtml('<p>\u0130</p><style>p{}</style><body><p>Visible body</p><script>x</script></body>')
+  assert.match(unicode, /\u0130/)
+  assert.match(unicode, /Visible body/)
+  assert.doesNotMatch(unicode, /x<\/script>/)
+
+  const unquotedSlash = stripNonContentHtml('<script data-base=/docs/>const hidden = 42;</script><p>Main</p>')
+  assert.match(unquotedSlash, /<p>Main<\/p>/)
+  assert.doesNotMatch(unquotedSlash, /hidden/)
+
+  const templateSlash = stripNonContentHtml('<template data-base=/docs/><p>Hidden</p></template><p>Main</p>')
+  assert.match(templateSlash, /<p>Main<\/p>/)
+  assert.doesNotMatch(templateSlash, /Hidden/)
+
+  const iframeRaw = stripNonContentHtml('<iframe><script></iframe><p>Visible body</p>')
+  assert.match(iframeRaw, /Visible body/)
+  assert.doesNotMatch(iframeRaw, /<iframe|<script/)
+
+  const svgSelfClosing = stripNonContentHtml('<svg data-x="1"/><body><p>Visible body</p></body>')
+  assert.match(svgSelfClosing, /Visible body/)
+  assert.doesNotMatch(svgSelfClosing, /<svg/)
+
+  const nestedSvgSelfClosing = stripNonContentHtml('<svg><title/></svg><p>Visible body</p>')
+  assert.match(nestedSvgSelfClosing, /Visible body/)
+  assert.doesNotMatch(nestedSvgSelfClosing, /<svg|<title/)
+
+  const nestedSvgStyle = stripNonContentHtml('<svg><style/></svg><p>Visible body</p>')
+  assert.match(nestedSvgStyle, /Visible body/)
+  assert.doesNotMatch(nestedSvgStyle, /<style/)
+
+  const htmlTemplateSlash = stripNonContentHtml('<template/><p>Hidden</p></template><p>Visible body</p>')
+  assert.match(htmlTemplateSlash, /Visible body/)
+  assert.doesNotMatch(htmlTemplateSlash, /Hidden/)
+})
+
+test('prepareHtmlForConversion keeps body content when a script head exceeds the cap', () => {
+  const html = '<html><head><title>Large head</title><script>var pad = "' + 'x'.repeat(5000) + '";</script></head>'
+    + '<body><h1>Visible main</h1><p>Body survives.</p></body></html>'
+  const prepared = prepareHtmlForConversion(html, 300)
+  assert.equal(prepared.truncated, false)
+  assert.match(prepared.text, /Visible main/)
+  assert.match(prepared.text, /Body survives/)
+  assert.doesNotMatch(prepared.text, /var pad/)
+})
+
 test('analyzeContent ignores headings inside fenced code blocks', () => {
   const markdown = '# Real\n\n```bash\n# not a heading\necho hi\n```\n\n~~~\n# also not\n~~~\n## Second'
   const { headings } = analyzeContent(markdown)
@@ -362,6 +438,47 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
   }
 })
 
+test('findLabelTargetInPage matches aria-labelledby accessible names', () => {
+  const attrs = new Map([['type', 'text'], ['aria-labelledby', 'lbl-1']])
+  const input = {
+    tagName: 'INPUT',
+    value: '',
+    disabled: false,
+    innerText: '',
+    textContent: '',
+    isContentEditable: false,
+    getAttribute(name) { return attrs.get(name) ?? null },
+    setAttribute(name, value) { attrs.set(name, String(value)) },
+    removeAttribute(name) { attrs.delete(name) },
+    hasAttribute(name) { return attrs.has(name) },
+    getClientRects() { return [{}] },
+    getBoundingClientRect() { return { width: 10, height: 10 } },
+  }
+  const labelSpan = { innerText: 'Email address', textContent: 'Email address' }
+  const document = {
+    querySelectorAll(selector) {
+      if (selector === '[data-dsh-web-run-label-target]') return attrs.has('data-dsh-web-run-label-target') ? [input] : []
+      return [input]
+    },
+    getElementById(id) { return id === 'lbl-1' ? labelSpan : null },
+  }
+  const window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  globalThis.document = document
+  globalThis.window = window
+  try {
+    const result = findLabelTargetInPage({ label: 'Email address', action: 'type' })
+    assert.equal(result.found, true)
+    assert.equal(input.getAttribute('data-dsh-web-run-label-target'), '1')
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
 test('extractControlsInPage never copies a password input value into its label', () => {
   const attributes = new Map([['type', 'password']])
   const input = {
@@ -396,6 +513,54 @@ test('extractControlsInPage never copies a password input value into its label',
     assert.equal(result.controls[0].label, '')
     assert.notEqual(result.controls[0].label, 'demo-only')
     assert.equal(result.controls[0].value, undefined)
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
+test('extractControlsInPage prefers associated labels and does not use a text input value as its label', () => {
+  const makeInput = (extra) => {
+    const attributes = new Map(Object.entries(extra.attributes ?? {}))
+    const element = {
+      tagName: 'INPUT',
+      value: extra.value,
+      disabled: false,
+      innerText: '',
+      textContent: '',
+      attributes,
+      getAttribute(name) { return attributes.get(name) ?? null },
+      setAttribute(name, value) { attributes.set(name, value) },
+      hasAttribute(name) { return attributes.has(name) },
+      getClientRects() { return [{}] },
+      getBoundingClientRect() { return { width: 10, height: 10 } },
+    }
+    if (extra.labels !== undefined) element.labels = extra.labels
+    return element
+  }
+  const labeled = makeInput({ attributes: { type: 'text', placeholder: 'Full name' }, value: 'Ada', labels: [{ innerText: 'Customer name', textContent: 'Customer name' }] })
+  const unlabeled = makeInput({ attributes: { type: 'text' }, value: 'typed value' })
+  const document = {
+    baseURI: 'https://fixture.invalid/',
+    title: 'Form',
+    querySelectorAll(selector) {
+      if (selector === '[data-dsh-web-run-ref]' || selector === '[data-dsh-web-run-label-target]') return []
+      return [labeled, unlabeled]
+    },
+  }
+  const window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  globalThis.document = document
+  globalThis.window = window
+  try {
+    const result = extractControlsInPage(10)
+    assert.equal(result.controls.length, 2)
+    assert.equal(result.controls[0].label, 'Customer name')
+    assert.equal(result.controls[0].value, 'Ada')
+    assert.equal(result.controls[1].label, '')
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
