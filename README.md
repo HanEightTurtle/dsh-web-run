@@ -188,4 +188,4 @@ skipped.
 
 ## License
 
-MIT. Current version: `0.1.1`.
+MIT. Current version: `0.1.2`.
