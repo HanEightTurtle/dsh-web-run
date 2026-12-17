@@ -17,7 +17,7 @@ import { registerSettingsRoute } from './lib/settings-rpc.js'
 export { WebRunRuntime } from './lib/web-run.js'
 export {
   playwrightProxy, playwrightBypass, resolveEndpoint, findLocalExecutable,
-  configuredEndpoint, validateEndpointUrl, DEFAULT_LAUNCH_ARGS, DEFAULT_BLOCKED_RESOURCE_TYPES,
+  configuredEndpoint, validateEndpointUrl, resolveUserDataDir, DEFAULT_LAUNCH_ARGS, DEFAULT_BLOCKED_RESOURCE_TYPES,
 } from './lib/browser.js'
 export { parseHtmlDocument, parseTextDocument, analyzeContent, exceedsConversionDepth, resolveLink } from './lib/document.js'
 
@@ -54,16 +54,18 @@ export const SYSTEM_PROMPT = [
  * @typedef {object} Config
  * @property {'auto'|'local'|'endpoint'} browserSource - Browser source: `auto` follows autoTarget (`endpoint` uses browserEndpoint or $DSH_BROWSER_ENDPOINT then local launch; `local` forces local launch); `local` forces a local launch and ignores endpoint sources; `endpoint` requires a configured endpoint or $DSH_BROWSER_ENDPOINT.
  * @property {'local'|'endpoint'} autoTarget - Target selected when `browserSource` is `auto`: `endpoint` uses browserEndpoint or $DSH_BROWSER_ENDPOINT and falls back to local launch; `local` forces a local launch and ignores endpoint sources.
+ * @property {boolean} isolated - Use isolated anonymous browser contexts per document instead of the default ordinary page. `false` (default) uses a persistent local profile or the endpoint's existing default context; the explicit browser `proxy` override is ignored in that mode.
  * @property {string} browserEndpoint - Existing browser to drive: a CDP URL or Playwright browser-server URL. Empty uses $DSH_BROWSER_ENDPOINT, else launches a local browser.
  * @property {'auto'|'cdp'|'endpoint'} connectMode - How to connect to an endpoint.
  * @property {Record<string, unknown>} connectOptions - Extra options passed to Playwright connect/connectOverCDP.
- * @property {Record<string, unknown>} launchOptions - Extra options passed to Playwright local chromium.launch.
+ * @property {Record<string, unknown>} launchOptions - Extra options passed to Playwright local launch (`chromium.launch` or `launchPersistentContext`).
  * @property {string[]} launchArgs - Chromium launch arguments for a local launch.
  * @property {number} connectTimeoutMs - Connection timeout in milliseconds.
  * @property {boolean} headless - Whether a local launch is headless.
  * @property {boolean} chromiumSandbox - Enable the Chromium sandbox for local launches (off by default; enabling requires a compatible host).
  * @property {string} chromeChannel - Local launch channel, e.g. `chrome` or `chromium`.
  * @property {string} chromeExecutablePath - Local launch executable; empty detects an installed browser.
+ * @property {string} userDataDir - Persistent profile directory for local ordinary pages; empty uses the per-user plugin data directory. Ignored when `isolated` is true.
  * @property {'load'|'domcontentloaded'|'networkidle'|'commit'} waitUntil - Navigation condition.
  * @property {number} browserTimeoutMs - Upper bound for one navigation/action.
  * @property {number} maxResponseBytes - Maximum response body size in bytes for the HTTP tier.
@@ -72,7 +74,7 @@ export const SYSTEM_PROMPT = [
  * @property {number} minTextChars - Visible text below this length counts as a JavaScript shell when SPA markers are present.
  * @property {string} userAgent - `User-Agent` for both tiers; empty keeps each tier's own identity.
  * @property {boolean} ignoreHttpsErrors - Ignore TLS certificate errors in the browser tier.
- * @property {string} proxy - Explicit HTTP(S) proxy URL; empty follows the process-wide DSH proxy policy. SOCKS proxies are rejected.
+ * @property {string} proxy - Explicit HTTP(S) proxy URL for HTTP fetches and isolated browser contexts; ignored for ordinary browser pages when `isolated` is false. Empty follows the process-wide DSH proxy policy. SOCKS proxies are rejected.
  * @property {number} requestTimeoutMs - Overall safety deadline for one web_run call.
  * @property {boolean} allowPrivateAddresses - Permit loopback, private, link-local and shared (CGNAT) destinations.
  * @property {number} maxBrowserConcurrency - Maximum concurrent browser renders; extra work waits in FIFO order.
@@ -99,6 +101,8 @@ export const Config = z.object({
     .description('Browser source: auto follows autoTarget; local forces a local launch and ignores endpoint sources; endpoint requires an endpoint.'),
   autoTarget: z.union([z.const('local'), z.const('endpoint')]).default('endpoint')
     .description('Target for browserSource auto: endpoint connects to browserEndpoint or $DSH_BROWSER_ENDPOINT and falls back to local launch when no endpoint is set; local forces a local launch and ignores endpoint sources.'),
+  isolated: z.boolean().default(false)
+    .description('Use an isolated anonymous browser context per document instead of the default ordinary page. False opens a persistent local profile or a page in the endpoint browser default context and ignores the explicit browser proxy override; true creates a fresh isolated context per render/live document where proxy applies.'),
   browserEndpoint: z.string().default('')
     .description('Existing browser or Playwright browser server: a CDP URL (http://host:port, ws://.../devtools/browser/...) or a Playwright endpoint (ws://host:port/..., for example ws://127.0.0.1:3000/chromium/playwright). Empty uses $DSH_BROWSER_ENDPOINT, else launches a local browser.'),
   connectMode: z.union([z.const('auto'), z.const('cdp'), z.const('endpoint')]).default('auto')
@@ -108,7 +112,7 @@ export const Config = z.object({
   connectTimeoutMs: z.number().default(5000)
     .description('Connection timeout in milliseconds.'),
   launchOptions: z.dict(z.any()).default({})
-    .description('Extra options passed to Playwright local chromium.launch, overriding derived defaults.'),
+    .description('Extra options passed to Playwright local launch (chromium.launch or launchPersistentContext), overriding derived defaults.'),
   launchArgs: z.array(z.string()).default([])
     .description('Additional Chromium launch arguments for a local launch; the AutomationControlled default is always prepended.'),
   headless: z.boolean().default(true)
@@ -119,6 +123,8 @@ export const Config = z.object({
     .description('Local launch channel, e.g. chrome or chromium. Empty uses the detected local browser executable.'),
   chromeExecutablePath: z.string().default('')
     .description('Local Chrome/Chromium executable path. Empty detects the first installed system Chrome/Chromium executable. The plugin never downloads a browser.'),
+  userDataDir: z.string().default('')
+    .description('Persistent profile directory for local ordinary pages. Empty uses the per-user plugin data directory (Linux ~/.local/share/dsh-web-run/chromium-profile, macOS ~/Library/Application Support/dsh-web-run/chromium-profile, Windows %LOCALAPPDATA%\\dsh-web-run\\chromium-profile). Supports ~ paths; ignored when isolated is true.'),
   waitUntil: z.union([z.const('load'), z.const('domcontentloaded'), z.const('networkidle'), z.const('commit')]).default('load')
     .description('Navigation condition. load returns once the page load event fires; networkidle waits for 500 ms of network quiet.'),
   browserTimeoutMs: z.number().default(15_000)
@@ -136,7 +142,7 @@ export const Config = z.object({
   ignoreHttpsErrors: z.boolean().default(false)
     .description('Ignore TLS certificate errors in the browser tier. Off by default; enabling weakens HTTPS verification.'),
   proxy: z.string().default('')
-    .description('Explicit HTTP(S) proxy URL (http:// or https://). SOCKS proxies are rejected. Empty follows the process-wide DSH proxy policy (HTTP_PROXY, NO_PROXY).'),
+    .description('Explicit HTTP(S) proxy URL (http:// or https://) for HTTP fetches and isolated browser contexts. Ignored for ordinary browser pages when isolated is false (the settings field is disabled in that mode). SOCKS proxies are rejected. Empty follows the process-wide DSH proxy policy (HTTP_PROXY, NO_PROXY).'),
   requestTimeoutMs: z.number().default(30_000)
     .description('Overall safety deadline for one web_run call, in milliseconds; the tool call budget still applies.'),
   allowPrivateAddresses: z.boolean().default(false)
@@ -248,6 +254,12 @@ export function validateConfig(config) {
   if (configured !== '') validateEndpointUrl('browserEndpoint', configured)
   if (!Array.isArray(config.launchArgs) || config.launchArgs.some(item => typeof item !== 'string')) {
     throw new Error('web-run: launchArgs must be an array of strings')
+  }
+  if (typeof config.isolated !== 'boolean') {
+    throw new Error('web-run: isolated must be a boolean')
+  }
+  if (typeof config.userDataDir !== 'string') {
+    throw new Error('web-run: userDataDir must be a string')
   }
   assertTimeout('browserTimeoutMs', config.browserTimeoutMs)
   assertTimeout('requestTimeoutMs', config.requestTimeoutMs)

@@ -254,10 +254,8 @@ test('response_length scales output budgets without exceeding configured ceiling
     runtime.execute(undefined, { action: 'outline', doc_id: id, response_length: null }),
     /response_length must be one of short, medium, long/,
   )
-  await assert.rejects(
-    runtime.execute(undefined, { action: 'outline', doc_id: id, lineno: 2 }),
-    /lineno is only valid for action "open"/,
-  )
+  const outlineWithPlaceholder = await runtime.execute(undefined, { action: 'outline', doc_id: id, lineno: 2 })
+  assert.match(outlineWithPlaceholder, /Heading 1/)
 
   const mediumOpen = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', response_length: 'medium' })
   assert.match(mediumOpen, /\.\.\. 6 more headings/)
@@ -305,11 +303,14 @@ test('open lineno anchors the preview and validates bounds', async t => {
     runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: lines + 1 }),
     /lineno \d+ is past the end of document/,
   )
+  const placeholder = await runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: 0 })
+  assert.match(placeholder, /^doc_id=d\d+ \(http, HTTP 200\)/)
+  assert.match(placeholder, /Preview:/)
   await assert.rejects(
-    runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: 0 }),
+    runtime.execute(undefined, { action: 'open', url: origin + '/many', mode: 'http', lineno: -1 }),
     /lineno must be a positive line number/,
   )
-  assert.equal(runtime.anonymous.docs.size, 2)
+  assert.equal(runtime.anonymous.docs.size, 3)
 
   const empty = await runtime.execute(undefined, { action: 'open', url: origin + '/empty', mode: 'http' })
   assert.match(empty, /\(empty document\)/)
@@ -325,6 +326,88 @@ test('open lineno anchors the preview and validates bounds', async t => {
   assert.equal(capacity.anonymous.docs.size, 1)
   const stillThere = await capacity.execute(undefined, { action: 'find', doc_id: keptId, pattern: 'needle' })
   assert.match(stillThere, /Found 1 match/)
+})
+
+test('model-filled placeholder arguments do not break actions', async t => {
+  const origin = await htmlFixture(t)
+  const fake = liveBrowserFixture()
+  const runtime = new WebRunRuntime(ctx, localConfig({ maxDocuments: 20 }), { browser: fake.tier })
+  t.after(() => runtime.dispose())
+  // gpt-6.2-sol style: sends every optional schema field with zero/empty defaults.
+  const placeholders = {
+    amount: 0,
+    case_sensitive: false,
+    char_offset: 0,
+    direction: 'down',
+    doc_id: '',
+    end: 0,
+    key: '',
+    label: '',
+    lineno: 0,
+    max_matches: 0,
+    mode: 'auto',
+    pattern: '',
+    ref: 0,
+    response_length: 'short',
+    selector: '',
+    start: 1,
+    submit: false,
+    text: '',
+    url: '',
+  }
+  const opened = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'open',
+    mode: 'http',
+    url: origin + '/article',
+    lineno: 1,
+  })
+  const id = docIdFrom(opened)
+  const outline = await runtime.execute(undefined, { ...placeholders, action: 'outline', doc_id: id })
+  assert.match(outline, /Main title/)
+  const found = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'find',
+    doc_id: id,
+    pattern: 'needle',
+    max_matches: 3,
+  })
+  assert.match(found, /Found 1 match/)
+  const range = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'read_range',
+    doc_id: id,
+    start: 1,
+    end: 8,
+  })
+  assert.match(range, /Read doc_id=d\d+ lines 1-8/)
+  const closed = await runtime.execute(undefined, { ...placeholders, action: 'close', doc_id: id })
+  assert.match(closed, /Closed doc_id=/)
+
+  const browserOpen = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'open',
+    mode: 'browser',
+    url: origin + '/app',
+    lineno: 1,
+  })
+  const browserId = docIdFrom(browserOpen)
+  const clicked = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'click',
+    doc_id: browserId,
+    label: 'Go',
+  })
+  assert.match(clicked, /Action click completed/)
+  const scrolled = await runtime.execute(undefined, {
+    ...placeholders,
+    action: 'scroll',
+    doc_id: browserId,
+    direction: 'down',
+    amount: 0,
+  })
+  assert.match(scrolled, /Action scroll completed/)
+  assert.deepEqual(fake.record.scrolls.at(-1), [{ direction: 'down', amount: 600 }])
 })
 
 test('find and read_range respect exact character ceilings with usable continuation', async t => {
@@ -1132,6 +1215,20 @@ test('request timeout covers a pending initial DNS lookup without masking it as 
   )
   assert.ok(Date.now() - started < 1000)
   await runtime.dispose()
+})
+
+test('ordinary browser proxy resolution ignores the configured proxy while HTTP keeps it', () => {
+  const explicit = 'http://explicit.proxy:8080'
+  const ordinary = new WebRunRuntime(ctx, localConfig({ proxy: explicit, isolated: false }), {
+    browser: { async dispose() {} },
+  })
+  assert.equal(ordinary.proxyFor(new URL('https://example.test/')), explicit)
+  assert.notEqual(ordinary.browserProxyFor(new URL('https://example.test/')), explicit)
+  const isolated = new WebRunRuntime(ctx, localConfig({ proxy: explicit, isolated: true }), {
+    browser: { async dispose() {} },
+  })
+  assert.equal(isolated.proxyFor(new URL('https://example.test/')), explicit)
+  assert.equal(isolated.browserProxyFor(new URL('https://example.test/')), explicit)
 })
 
 test('read_range continues a truncated long line with char_offset', async t => {

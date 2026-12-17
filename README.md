@@ -33,6 +33,22 @@ and bounded, comments and non-content blocks (`script`, `style`, `noscript`,
 content; live page snapshots retry when a client-side redirect replaces the
 document mid-read.
 
+Browser pages open as an **ordinary page** by default: a local launch uses one
+persistent profile (`launchPersistentContext`, directory configured by
+`userDataDir` or a per-user plugin data directory), and an endpoint connection
+reuses the endpoint browser's existing default context when it has one (or
+creates one shared context for that connection). Each render/live document gets
+its own tab/page and closes only that page, while cookies, local storage and
+logins persist and are shared across documents, agents and sessions for as long
+as the profile/shared context lives (a plugin-created endpoint context is not
+persisted across browser reconnects). Set `isolated: true` to restore a fresh
+anonymous context per document (for a local launch this uses `chromium.launch`
+and ignores `userDataDir`). While `isolated` is off, the explicit browser proxy
+setting is ignored for ordinary pages (the settings page disables the proxy
+field and shows the reason), so those pages keep the persistent profile or
+endpoint browser's own proxy settings; the configured proxy still applies to
+HTTP static fetches and to browser contexts when `isolated: true`.
+
 Search is deliberately not part of `web_run`: use the official `web_search` to
 discover URLs, then `web_run` to open them. The bundle's `cordis.patch.yml`
 disables the host `web_fetch` tool (`@deepseek-ai/dsh-tool-web` `fetch: false`,
@@ -49,15 +65,24 @@ allowed as returned; with a fake-IP resolver the local proxy/TUN egress rules
 decide the actual destination. Destination checks resolve names before
 connecting and on each hop, but they do not pin the resolved address against
 DNS rebinding; for strict SSRF isolation combine the policy with network egress
-controls (see [docs/DETAIL.md](docs/DETAIL.md#limitations)). Local browsers route
-every HTTP request and CONNECT tunnel through a loopback bridge that validates
-the destination and applies the DSH proxy policy per URL; proxy credentials are
-added only by the bridge when connecting to an upstream HTTP(S) proxy and are
-never exposed to the browser context. Explicit SOCKS proxies are rejected.
-Service workers are blocked and popups are closed; browser WebSocket
-destinations are validated too. A remote browser endpoint cannot use the
-loopback bridge and is best-effort for redirect/subresource routing; use a
-trusted network egress policy with remote endpoints. Documents and live browser
+controls (see [docs/DETAIL.md](docs/DETAIL.md#limitations)). Local browsers route every HTTP request and CONNECT tunnel through a loopback
+bridge that validates the destination and applies the DSH proxy policy per URL;
+proxy credentials are added only by the bridge when connecting to an upstream
+HTTP(S) proxy and are never exposed to the browser context. Explicit SOCKS
+proxies are rejected. Service workers are blocked and popups are closed in
+isolated contexts and persistent local launches; browser WebSocket destinations
+are validated too. A remote browser endpoint cannot use the loopback bridge and
+is best-effort for redirect/subresource routing; an endpoint's existing default
+context keeps its own proxy, User-Agent, TLS, download and service-worker
+settings. In ordinary endpoint mode the explicit `proxy` override is ignored
+(the settings page disables the proxy field and shows the reason), while
+`userAgent` or `ignoreHttpsErrors` overrides (and a DSH proxy route the existing
+context cannot apply) are rejected with a hint to set `isolated: true`. Shared
+ordinary endpoint pages inherit browser state and may
+contain existing service workers, and page-scoped routing cannot intercept a
+popup's very first request in an external default context or stop a redirect hop
+before it is dispatched; use `isolated: true` or a trusted network egress policy
+when strict isolation is required. Documents and live browser
 pages are bounded per agent/session by count and idle TTL (expired pages are
 actively reclaimed), and the shared browser is closed when no render or live
 page remains.
@@ -126,10 +151,16 @@ afterwards for tag-driven releases.
 ## Configuration
 
 The basic form configures browser source (`auto`, `local`, or `endpoint`),
-an auto target (`local` or `endpoint`) when source is `auto`, local executable
-path or endpoint, connection protocol and HTTP(S) proxy. Source and target
-fields share a draft, so switching between sources keeps the other source’s
-already-filled values.
+an auto target (`local` or `endpoint`) when source is `auto`, whether to use an
+isolated anonymous context, the local executable path and persistent profile
+directory, endpoint and connection protocol, and HTTP(S) proxy. Local launches
+default to an ordinary persistent profile so cookies and logins survive between
+calls; endpoints default to the endpoint browser's ordinary context. Enable
+`isolated` to open a fresh anonymous context per document; while `isolated` is
+off the proxy field is disabled with an explanation and is ignored for browser
+pages (HTTP static fetches still use it). Source and target fields share a
+draft, so switching between sources keeps the other source’s already-filled
+values.
 User-Agent, headless mode, Chromium sandbox, navigation
 condition, timeouts, limits, launch arguments, document/action bounds,
 destination policy and the advanced JSON fields live under **Advanced

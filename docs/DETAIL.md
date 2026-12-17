@@ -36,15 +36,25 @@ with `mode: "browser"`; it never pretends to click a downloaded page.
 Open **Plugins → Web run** to configure the browser backend and limits. The
 page reads the running row config and saves a validated candidate through the
 profile's configEditor; the plugin restarts after a save. The basic form shows
-browser source (`auto`, `local`, or `endpoint`) and, when the source is `auto`,
-an **Auto browser target** selector (`local` or `endpoint`) that reveals the
-matching local executable path or connection protocol/endpoint fields. Source
-and target fields share one draft, so switching between `auto`, `local` and
-`endpoint` keeps already filled local and endpoint values without clearing the
-other side. The proxy row has a **Test** button that probes reachability from
-the DSH Host process, and the visible local/endpoint row has a **Test browser**
-button that connects/launches the configured browser and renders a trivial probe
-document. All limits and advanced fields are folded under **Advanced options**.
+browser source (`auto`, `local`, or `endpoint`), an **Auto browser target**
+selector (`local` or `endpoint`) when the source is `auto`, the **Use isolated
+anonymous context** toggle, the matching local executable path plus profile
+directory (when not isolated) or connection protocol/endpoint fields, and the
+HTTP(S) proxy. Source and target fields share one draft, so switching between
+`auto`, `local` and `endpoint` keeps already filled local and endpoint values
+without clearing the other side. When the isolated-context toggle is off, the
+proxy row is disabled/greyed with an explanation: ordinary browser pages keep
+the persistent profile or endpoint context's own proxy settings and ignore the
+configured value (HTTP static fetches still use it), and enabling isolated mode
+makes the field editable and effective for browser contexts. The proxy row has
+a **Test** button that probes reachability from the DSH Host process, and the
+visible local/endpoint row has a **Test browser** button that connects/launches
+the configured browser and renders a trivial probe document. When the test must
+create a context it uses an isolated probe context (and a temporary profile for
+local ordinary launches) so it does not contend with a running instance for
+`userDataDir`; on an endpoint that already exposes a default context it just
+opens and closes a probe page there without modifying that context. All limits
+and advanced fields are folded under **Advanced options**.
 
 ## `web_run` actions and result bounds
 
@@ -63,7 +73,11 @@ targets, and page content is labeled as external, untrusted data.
   count, headings, HTTP links or live controls, and a small preview bounded by
   the effective `openPreviewLines`/`openPreviewChars`. `lineno` anchors the
   preview at a specific line so jumping into a long page does not return earlier
-  content. A large page is not returned whole.
+  content. A large page is not returned whole. Parameters that do not apply to
+  the current action are ignored, and a `0` placeholder for an optional positive
+  integer (`lineno`, `start`, `end`, `max_matches`, `ref`, `amount`) is treated
+  as omitted, so models that fill every schema property with default values do
+  not break actions; negative or non-integer explicit values are still rejected.
 - **`outline`** — headings with line numbers. HTTP documents list links with
   their resolved URLs (honoring `<base>` and omitting hidden links). Browser
   documents refresh the live page DOM and controls first, then list visible
@@ -152,10 +166,20 @@ that `location.href` omits do not look like a navigation race.
   `close` or reuse an open document.
 - The shared browser connection stays open while any live page exists. When no
   render or live page remains, `browserIdleTimeoutMs` (default 60,000 ms; `0`
-  disables) closes the connection and loopback proxy bridge. Browser disconnect,
+  disables) closes the connection, a plugin-created shared endpoint context,
+  persistent profile and loopback proxy bridge. With an endpoint's existing
+  default context, only the pages opened by this plugin are closed; pre-existing
+  pages and the endpoint's default context stay open. Browser disconnect,
   page/context close, popups, and agent disposal release live-session state.
-- Plugin unload / agent disposal closes every live context and its browser
-  connection.
+- Agent disposal closes that agent's documents and their pages/live contexts,
+  but leaves the shared browser connection to normal idle reclaim. Plugin
+  unload / runtime dispose closes every live document's page (or its isolated
+  context), in-flight render/probe pages, the plugin-owned browser/persistent
+  profile connection and any plugin-created shared endpoint context; an
+  endpoint's pre-existing default context and its other pages are left running.
+- Ordinary pages are shared across documents, agents and sessions while the
+  profile/shared context lives; a plugin-created endpoint context fallback is
+  shared only for that browser connection and is not persisted across reconnects.
 - Concurrency is bounded by `maxBrowserConcurrency` (FIFO waiters) for browser
   work, including live actions and outline refreshes; one `web_run` call mutates
   its live page serially. Calls on the same document are serialized; a cancelled
@@ -179,11 +203,19 @@ the local proxy/TUN rules. IPv6 fake-IP addresses inside ULA (for example
 - the initial URL;
 - every HTTP redirect hop;
 - every browser request, including main-frame redirects and subresources:
-  the local loopback bridge validates each HTTP request, CONNECT destination and
-  Upgrade target before connecting; Playwright routing validates visible requests;
-  redirect requests are inspected separately and the page is closed on a blocked
-  destination or after five redirects, WebSocket destinations are validated,
-  service workers are blocked, and popups are closed;
+  plugin-owned contexts use a context-level route so popup first requests are
+  also intercepted; an external endpoint default context uses page-scoped routes
+  so the user's other pages are untouched (its popup first requests and
+  already-registered service workers are outside that route); the local loopback
+  bridge validates each HTTP request, CONNECT destination and Upgrade target
+  before connecting; Playwright routing validates visible requests and rejects
+  requests whose DSH proxy route cannot be applied by the existing/shared
+  context; redirect requests are inspected separately and the page is closed on
+  a blocked destination, proxy mismatch or after five redirects; WebSocket
+  destinations are validated where routing is available (owned contexts always,
+  external contexts unless another client owns the WebSocket binding); service
+  workers are blocked in plugin-owned contexts (not in an external endpoint
+  default context), and popups are closed;
 - a redirect hop cap of five for the HTTP tier: the sixth hop is rejected before
   it is sent. The browser tier observes redirects passively (visible Playwright
   requests) and closes the page when more than five redirect ancestors are
@@ -251,7 +283,20 @@ applied. The browser tier gets its browser in one of two ways:
    local port or protocol is probed. CDP endpoints use `connectOverCDP`;
    Playwright browser-server endpoints use `chromium.connect`. `connectMode:
    auto` picks `endpoint` for WebSocket URLs without `/devtools/`, otherwise
-   CDP.
+   CDP. By default this opens an ordinary page in the endpoint browser's
+   existing default context (`browser.contexts()[0]`); if the endpoint exposes
+   no context, the plugin creates and reuses one shared context for that
+   connection. Each render/live document opens its own page/tab and closes only
+   that page, leaving pre-existing endpoint pages and the default context open.
+   The existing context keeps the endpoint browser's own proxy, User-Agent, TLS,
+   download and service-worker settings. In this ordinary mode the explicit
+   plugin `proxy` setting is ignored (the settings field is disabled and shows
+   the reason; HTTP static fetches still use the proxy), while explicit
+   `userAgent` or `ignoreHttpsErrors` overrides and a DSH proxy route the
+   existing context cannot apply are rejected with a hint to set
+   `isolated: true`. With `isolated: true`, every render/live document gets a
+   fresh isolated context that is closed when done, and the explicit proxy
+   applies to those browser contexts.
 2. **A local launch.** Used when `browserSource` is `local`, or `auto` with
    `autoTarget: local`, or `auto` with no endpoint configured. It launches the
    local Chromium with `patchright`. `chromeExecutablePath` selects the binary; empty auto-detects
@@ -263,34 +308,78 @@ applied. The browser tier gets its browser in one of two ways:
    host supports it), an empty User-Agent (each tier keeps its own identity),
    and `--disable-blink-features=AutomationControlled`; launch arguments from
    `launchArgs` and `launchOptions.args` are merged so the AutomationControlled
-   default stays.
+   default stays. By default a local launch uses
+   `chromium.launchPersistentContext` with one shared ordinary persistent
+   profile, so cookies, local storage and logins survive between calls. Each
+   render/live document opens its own page/tab in that profile and closes only
+   that page; the profile is closed after the idle timeout when no live page
+   remains. `userDataDir` selects the profile directory; when empty the plugin
+   uses the per-user application-data directory
+   (`~/.local/share/dsh-web-run/chromium-profile` on Linux,
+   `~/Library/Application Support/dsh-web-run/chromium-profile` on macOS,
+   `%LOCALAPPDATA%\dsh-web-run\chromium-profile` on Windows). Pointing it at a
+   desktop browser's live profile is discouraged because a running browser holds
+   the profile lock. The explicit proxy setting is ignored for the ordinary
+   persistent profile (the loopback bridge still enforces the DSH proxy policy
+   and destination checks); with `isolated: true`, a local launch uses
+   `chromium.launch`, creates an anonymous isolated context per document,
+   ignores `userDataDir`, and applies the explicit proxy when configured.
 
-Each live document has its own isolated browser context, so cookies and storage
-never leak between documents. Downloads are disabled (`acceptDownloads: false`),
-service workers are blocked (`serviceWorkers: 'block'`), popups are closed, and
-WebSocket destinations are validated. The context blocks `blockResourceTypes`
-(default `image`, `font`, `media`) and applies the destination policy to every
-request before it is sent; blocked main-frame requests fail the open/action.
+In isolated contexts and persistent local launches, downloads are disabled
+(`acceptDownloads: false`), service workers are blocked (`serviceWorkers:
+'block'`), and popups are closed. Plugin-owned contexts (isolated, persistent
+local, and a plugin-created shared endpoint context) install one context-level
+HTTP route so popup first requests are also validated and blocked before
+dispatch; the page's own popup/download handlers close popups and cancel
+downloads. For an endpoint's external existing default context the route is
+page-scoped, so the user's other pages are untouched, but a popup's first
+request cannot be intercepted, redirect hops are observed only after being
+dispatched, and WebSocket routing may be unavailable when another client
+already owns that context's WebSocket binding; use `isolated: true` when that
+boundary matters. `blockResourceTypes`
+(default `image`, `font`, `media`) is enforced on managed page requests; every
+request that can be intercepted by routing is checked against the destination
+and proxy policy before it is allowed through, redirect hops are checked as
+they are observed, and blocked main-frame requests fail the open/action. The
+shared endpoint's
+existing default context can still contain service workers registered by the
+user's browser, which page-level routing does not see; use `isolated: true` when
+strict destination enforcement is required.
 
 ### Browser proxy routing
 
-- A local launch or loopback CDP endpoint always points its browser context at
-  the in-process loopback bridge. For each HTTP request, CONNECT tunnel and
-  Upgrade the bridge validates the destination and asks the explicit `proxy`
-  config or the DSH proxy policy (`proxyRouteFor`) for the route, then forwards
-  directly or through the selected HTTP(S) upstream proxy. Proxy credentials are
-  added by the bridge only on requests to the upstream proxy; they are never
-  placed in browser context credentials and are not sent to origin sites.
+- A plugin-owned local launch or loopback CDP context (isolated context,
+  persistent local profile, or a plugin-created shared endpoint context) points
+  its browser context at the in-process loopback bridge. For each HTTP request,
+  CONNECT tunnel and Upgrade the bridge validates the destination and asks the
+  DSH proxy policy (`proxyRouteFor`) for the route; in `isolated: true` mode an
+  explicit `proxy` config takes precedence. It then forwards directly or through
+  the selected HTTP(S) upstream proxy. Proxy credentials are added by the bridge
+  only on requests to the upstream proxy; they are never placed in browser
+  context credentials and are not sent to origin sites. A persistent local
+  launch configures this bridge on the shared context when it is launched;
+  isolated local/loopback-endpoint contexts configure it per context. A loopback
+  CDP endpoint whose existing default context is reused does not receive the
+  bridge because changing that context's proxy would affect the user's other
+  pages; its explicit `proxy` config is ignored in ordinary mode and every page
+  request is checked against the DSH proxy route instead (a required route is
+  rejected with a hint to set `isolated: true`).
 - Only HTTP(S) upstream proxies (`http://` or `https://`) are supported. Explicit
   SOCKS/SOCKS5h proxies are rejected at configuration and bridge layers. Upstream
   proxy TLS certificates are always verified; `ignoreHttpsErrors` applies only to
   page target TLS.
-- A remote (non-loopback) endpoint cannot reach the loopback bridge. There, a
-  proxied context gets the upstream proxy plus a bypass list built from
-  `NO_PROXY`; direct decisions that Chromium's bypass list cannot represent make
-  the call fail rather than silently route differently. Remote endpoints with
-  authenticated proxies are refused because the driver cannot isolate proxy
-  credentials from site authentication prompts.
+- A remote (non-loopback) endpoint cannot reach the loopback bridge. In
+  `isolated: true` mode an explicit or policy-proxied context gets the upstream
+  proxy plus a bypass list built from `NO_PROXY`; in ordinary mode a
+  plugin-created shared endpoint context follows only the DSH proxy policy
+  (explicit proxy ignored). Direct decisions that Chromium's bypass list cannot
+  represent make the call fail rather than silently route differently.
+  Authenticated proxies are refused because the driver cannot isolate proxy
+  credentials from site authentication prompts. When an endpoint's existing
+  default context is reused as an ordinary page, its network stack belongs to
+  the endpoint browser and cannot be replaced; the explicit `proxy` config is
+  ignored in that mode, while a DSH proxy route for the target is rejected with
+  a hint to set `isolated: true`.
 - If policy resolution fails, the call fails with `WEB_PROVIDER_ERROR` rather
   than silently connecting directly.
 
@@ -328,12 +417,14 @@ default.
 | --- | --- | --- |
 | `browserSource` | `auto` | `auto` follows `autoTarget`; `local` forces local launch and ignores endpoint sources; `endpoint` requires an endpoint. Switching source keeps the other source fields stored for later reuse. |
 | `autoTarget` | `endpoint` | Target for `browserSource: auto`: `endpoint` uses `browserEndpoint` or `$DSH_BROWSER_ENDPOINT` and falls back to local launch when neither is set; `local` forces local launch and ignores endpoint sources. |
+| `isolated` | `false` | Open a fresh isolated anonymous context per render/live document instead of the default ordinary page. Local launches then use `chromium.launch`, ignore `userDataDir`, and apply the explicit browser proxy; endpoints create/close an isolated context per document instead of reusing the existing default context. When false, ordinary browser pages ignore the explicit browser `proxy` setting (the settings field is disabled and shows the reason). |
 | `browserEndpoint` | `""` | Existing browser endpoint: a CDP URL (`http://host:port`, `ws://host/devtools/browser/…`) or a Playwright browser-server URL (`ws://host:port/…`). Empty uses `$DSH_BROWSER_ENDPOINT` when source resolves to endpoint, otherwise launches locally. Stored even when source is `local` so switching back reuses it. |
 | `connectMode` | `auto` | `cdp` connects with `connectOverCDP`; `endpoint` connects with `chromium.connect`; `auto` infers from the endpoint URL. |
 | `chromeExecutablePath` | `""` | Local Chrome/Chromium executable path; empty auto-detects an installed browser. The plugin never downloads one. |
+| `userDataDir` | `""` | Persistent profile directory for ordinary local launches. Empty uses the per-user plugin data directory (Linux `~/.local/share/dsh-web-run/chromium-profile`, macOS `~/Library/Application Support/dsh-web-run/chromium-profile`, Windows `%LOCALAPPDATA%\dsh-web-run\chromium-profile`). Supports `~` paths; ignored when `isolated` is true. |
 | `connectOptions` | `{}` | Extra options for Playwright `connect`/`connectOverCDP`. |
 | `connectTimeoutMs` | `5000` | Connection timeout in milliseconds. |
-| `launchOptions` | `{}` | Extra options for local `chromium.launch`; `launchOptions.args` is merged after derived args. |
+| `launchOptions` | `{}` | Extra options for local launch (`chromium.launch` or `launchPersistentContext`); `launchOptions.args` is merged after derived args. |
 | `launchArgs` | `[]` | Additional Chromium launch arguments; the AutomationControlled default is always kept. |
 | `headless` | `true` | Whether a local launch is headless. |
 | `chromiumSandbox` | `false` | Enable Chromium sandbox for local launches; requires host support and weakens isolation when off. |
@@ -346,7 +437,7 @@ default.
 | `minTextChars` | `300` | Visible-text threshold for the JavaScript-shell check. |
 | `userAgent` | `""` | User-Agent for both tiers; empty keeps each tier's own identity. |
 | `ignoreHttpsErrors` | `false` | Ignore TLS certificate errors in the browser tier. |
-| `proxy` | `""` | Explicit HTTP(S) proxy URL (`http://` or `https://`); empty follows the DSH proxy policy. SOCKS proxies are rejected. |
+| `proxy` | `""` | Explicit HTTP(S) proxy URL (`http://` or `https://`) for HTTP static fetches and isolated browser contexts; ignored for ordinary browser pages when `isolated` is false (the settings field is disabled with an explanation). Empty follows the DSH proxy policy. SOCKS proxies are rejected. |
 | `requestTimeoutMs` | `30000` | Overall safety deadline for one `web_run` call; also the tool-call timeout budget. |
 | `allowPrivateAddresses` | `false` | Permit loopback, private, link-local and shared/CGNAT destinations. |
 | `maxBrowserConcurrency` | `2` | Maximum concurrent browser renders; extra work waits FIFO. |
@@ -377,6 +468,10 @@ Example browser connection settings:
   config:
     browserEndpoint: 'ws://127.0.0.1:3000/playwright'
     connectMode: endpoint
+    # Set isolated: true to apply the explicit proxy, plugin User-Agent/TLS
+    # overrides, or get a fresh context per document; false reuses the
+    # endpoint's ordinary context and ignores the explicit browser proxy.
+    isolated: false
     connectOptions:
       headers: { Authorization: 'Bearer <token>' }
     # Or a CDP endpoint:
@@ -413,23 +508,49 @@ The bundle patch disables the official fetch tool while keeping search:
 - Ref-based browser targets are tied to the latest snapshot; after a navigation
   or DOM-changing action, call `outline` (or use the refreshed refs returned by
   the action) before clicking another element.
+- **Normal endpoint pages reuse the endpoint browser's default context.** They
+  share its cookies/storage and inherit its proxy, User-Agent, TLS, download and
+  service-worker settings. The explicit browser `proxy` setting is ignored in
+  that mode (the settings field is disabled with an explanation; HTTP static
+  fetches still use the configured proxy), while `userAgent`/`ignoreHttpsErrors`
+  overrides and a DSH proxy route for the target are rejected instead of being
+  silently ignored; set `isolated: true` for a fresh isolated context where the
+  proxy applies. Existing service workers in that browser are not blocked by
+  page-scoped routing, and page-level destination checks do not see
+  service-worker-originated requests. Page-scoped routing also cannot intercept a
+  popup's very first request in an external default context (owned contexts use
+  context-level routing), cannot stop a redirect hop before it is dispatched,
+  and cannot install WebSocket routing when another client already owns that
+  context's WebSocket binding. Downloads also follow the endpoint browser's own
+  behavior; page-level download cancellation is best-effort when the driver does
+  not report downloads (for example a CDP default context connected with
+  `noDefaults`, which the plugin uses to preserve that context's settings). Use
+  `isolated: true` or trusted network egress controls when strict isolation is
+  required. Shared ordinary pages also share cookies/local storage across
+  documents, agents and sessions by design.
 - **Remote browser routing is best-effort.** A browser on another machine or
-  container cannot reach the loopback bridge. The context gets at most one
-  unauthenticated HTTP(S) proxy and a Chromium bypass list; redirects and
-  subresources cannot be validated at the local connection layer. Use a trusted
+  container cannot reach the loopback bridge. In isolated mode the context gets
+  at most one unauthenticated HTTP(S) proxy and a Chromium bypass list; redirects
+  and subresources cannot be validated at the local connection layer. An
+  endpoint's existing default context keeps its own network stack. Use a trusted
   network egress policy with remote endpoints; authenticated proxies are refused
   for remote endpoints.
 - **Local browser sandbox is off by default.** `chromiumSandbox: false` keeps
   container compatibility; untrusted pages should run with sandboxing enabled
-  where supported, or in an isolated remote browser.
+  where supported, or in an isolated remote browser. Pointing `userDataDir` at a
+  desktop browser's live profile is discouraged because a running browser holds
+  the profile lock and recent Chrome policies limit automating the main profile.
 - **Interactive browser actions can mutate site state.** `web_run` uses the
   same tool permissions as other tools; deployments that need read-only
-  browsing should restrict the tool or require approval. Service workers are
-  blocked, and popups are closed, which may break some sites.
+  browsing should restrict the tool or require approval. Plugin-owned contexts
+  block service workers, cancel downloads and close popups, which may break some
+  sites; an endpoint's external existing default context keeps its browser's own
+  service-worker and download behavior.
 - **Rendered DOM is serialized before caps apply.** `maxHtmlChars` and
   `maxBodyChars` truncate after `page.content()` and non-content stripping, so a
-  very large DOM can still consume memory before truncation. Browser downloads
-  are disabled.
+  very large DOM can still consume memory before truncation. Downloads are
+  disabled in plugin-owned contexts and best-effort cancelled on managed pages
+  of an external endpoint default context.
 - **The destination check is done before transport and on each browser/HTTP
   hop; it does not pin the DNS answer used by the transport against a later
   DNS rebind.** For strict SSRF isolation combine this policy with network
@@ -459,8 +580,14 @@ small-ceiling handling, `open` line-anchored preview with pre-commit
 validation, rejected-refresh non-commit and ref invalidation, non-content HTML
 stripping with raw-text/RCDATA/template semantics, capacity-error diagnostics,
 long-line and exact character-budget continuation, document store bounds,
-HTTP-vs-browser mode rules, settings load/save, dynamic `web_fetch` hiding, and
-tool registration. Real Chromium coverage remains an opt-in smoke test
+HTTP-vs-browser mode rules, settings load/save, dynamic `web_fetch` hiding,
+ordinary persistent local profiles and `userDataDir`, normal endpoint default
+context reuse, isolated-context opt-in, endpoint override rejection, ordinary
+browser proxy ignore vs isolated proxy application, per-request proxy
+compatibility checks, WebSocket route-conflict handling, cancellation and
+dispose lease cleanup, listener cleanup, `noDefaults` CDP connections, probe
+isolation and temporary profiles, settings field preservation, and tool
+registration. Real Chromium coverage remains an opt-in smoke test
 (`BROWSER_TEST_ENDPOINT`).
 
 Set `BROWSER_TEST_ENDPOINT` to include the real-browser smoke test, for

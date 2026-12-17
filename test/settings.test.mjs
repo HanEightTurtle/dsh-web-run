@@ -228,6 +228,8 @@ test('settings keep source fields when switching and reject invalid endpoints or
   assert.throws(() => Config({ browserEndpoint: 'ws://' }) && validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
   assert.throws(() => validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
   assert.throws(() => validateConfig(Config({ launchOptions: { timeout: -1 } })), /launchOptions.timeout/)
+  assert.throws(() => validateConfig({ ...Config({}), isolated: 'yes' }), /isolated must be a boolean/)
+  assert.throws(() => validateConfig({ ...Config({}), userDataDir: 5 }), /userDataDir must be a string/)
   const handler = settingsHandler()
   const socks = await handler('testProxy', { proxy: 'socks5h://127.0.0.1:1080' }, undefined, owner)
   assert.equal(socks.ok, false)
@@ -273,4 +275,50 @@ test('settings save keeps the other source fields when browserSource changes', a
   assert.equal(saved.value.config.chromeExecutablePath, '/usr/bin/chromium')
   assert.equal(written.browserEndpoint, endpoint)
   assert.equal(written.chromeExecutablePath, '/usr/bin/chromium')
+})
+
+test('settings save preserves stored isolated and userDataDir fields across switches', async () => {
+  let handler
+  let written
+  let current = { userDataDir: '/data/profile', isolated: false, browserSource: 'local' }
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
+          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: current, override: {} }],
+          documentPath: 'profile-patch',
+          edit: async (_entry, change) => {
+            written = change(current, current)
+            current = written
+          },
+        },
+      })
+    },
+  }
+  const initial = Config(current)
+  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
+  const loaded = await handler('load', {}, undefined, owner)
+  assert.equal(loaded.value.config.userDataDir, '/data/profile')
+  assert.equal(loaded.value.config.isolated, false)
+
+  const saved = await handler('save', {
+    config: { ...loaded.value.config, isolated: true },
+    changes: ['isolated'],
+  }, undefined, owner)
+  assert.equal(saved.ok, true)
+  assert.equal(written.isolated, true)
+  assert.equal(written.userDataDir, '/data/profile')
+
+  const restored = await handler('save', {
+    config: { ...loaded.value.config, isolated: false, userDataDir: '/data/other-profile' },
+    changes: ['isolated', 'userDataDir'],
+  }, undefined, owner)
+  assert.equal(restored.ok, true)
+  assert.equal(restored.value.config.isolated, false)
+  assert.equal(restored.value.config.userDataDir, '/data/other-profile')
+  assert.equal(written.userDataDir, '/data/other-profile')
 })

@@ -64,8 +64,8 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
     server.closeAllConnections()
   })
   const origin = `http://${host}:${server.address().port}`
-  const runtimeFor = (proxy = '') => {
-    const config = Config({ browserEndpoint: endpoint, proxy, waitUntil: 'networkidle', requestTimeoutMs: 30_000, browserTimeoutMs: 20_000, actionSettleMs: 80, allowPrivateAddresses: true })
+  const runtimeFor = (proxy = '', isolated = false) => {
+    const config = Config({ browserEndpoint: endpoint, proxy, isolated, waitUntil: 'networkidle', requestTimeoutMs: 30_000, browserTimeoutMs: 20_000, actionSettleMs: 80, allowPrivateAddresses: true })
     const runtime = new WebRunRuntime({}, config)
     t.after(() => runtime.dispose())
     return runtime
@@ -90,7 +90,7 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: interactiveId, direction: 'down', amount: 10 })
   assert.match(scrolled, /Action scroll completed/)
 
-  const proxied = await runtimeFor(origin).execute(undefined, { action: 'open', url: proxyOrigin + '/spa', mode: 'auto' })
+  const proxied = await runtimeFor(origin, true).execute(undefined, { action: 'open', url: proxyOrigin + '/spa', mode: 'auto' })
   assert.match(proxied, /Rendered by JS/)
   assert.ok(proxyPaths.includes('/app.js'), 'the browser did not fetch the script through the proxy')
 })
