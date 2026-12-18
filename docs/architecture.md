@@ -8,7 +8,7 @@
 web_search → take source URLs → web_run open → outline / find / read_range (or browser actions)
 ```
 
-`web_run` never implements search itself, so there is no second search stack. The bundle patch disables the host `tool-web` fetch tool (`fetch: false`, `search: true`), overrides DSH 0.3's `preset-chat` allow list to offer `web_search` and `web_run` with `fetch: false`, and the plugin also hides an inherited `web_fetch` tool per agent so the other shipped Web app presets lose it too; unloading the plugin restores it. `web_search` is never touched. On DSH `0.3.0-rc.3` the per-agent deny is installed unconditionally (unknown deny names are accepted, covering presets and PTC roots) and the tool carries `host: 'independent'` plus `ToolDefinition.guidance`; on DSH `0.2.2-rc.5` the plugin uses the legacy `systemPrompt.section` with the step `toolSet` view and checks that `web_fetch` is visible before calling `restrict`. The DSH 0.2.x branch is transitional in `0.1.3` and is removed with DSH 0.2.x support in the next release.
+`web_run` never implements search itself, so there is no second search stack. The bundle patch disables the host `tool-web` fetch tool (`fetch: false`, `search: true`), overrides DSH 0.3's `preset-chat` allow list to offer `web_search` and `web_run` with `fetch: false`, and the plugin also hides an inherited `web_fetch` tool per agent so the other shipped Web app presets lose it too; unloading the plugin restores it. The `web_search` tool itself is never touched. The per-agent deny is installed unconditionally (unknown deny names are accepted, covering presets and PTC roots and surviving preset switches without a `tools/change` listener). DSH 0.3.0-rc.3 `dsh-tool-web` decides its prompt sections from its own Agent tool registry instead of resolved tool visibility, so the same agent scope shadows the `tool:web_fetch` section (empty while hidden) and the `tool:web_search` section (search-only while `web_fetch` is hidden, official follow-up text if both are visible); unloading restores the official sections. The tool carries `host: 'independent'` and states its rules in its description and parameter descriptions instead of a `ToolDefinition.guidance` section.
 
 The model-facing modes, actions, parameters and result bounds are documented in [modules/actions-and-results.md](modules/actions-and-results.md).
 
@@ -21,7 +21,7 @@ The model-facing modes, actions, parameters and result bounds are documented in 
 | Browser tier | `lib/browser.js` | Local/persistent/endpoint/isolated contexts, routing, snapshots, action helpers, lifecycle |
 | Classification/policy | `lib/classify.js`, `lib/policy.js` | Challenge/shell detection, destination validation, media/charset policy |
 | Proxy routing | `lib/proxy-bridge.js`, `lib/proxy-test.js` | Loopback policy bridge; settings proxy/browser probes |
-| Settings | `lib/settings-rpc.js`, `client.js` | `/web-run-rpc`, settings page draft/save and probe controls |
+| Settings | `lib/settings-rpc.js`, `client.js` | `/web-run-rpc` over the Connection RPC channel, settings page draft/save and probe controls |
 | Manifest/docs checks | `scripts/check-manifest.mjs` | Version/files/exports/peer/locale/icons/awesome entry checks |
 
 ## Component and action surface

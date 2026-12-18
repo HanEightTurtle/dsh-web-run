@@ -27,17 +27,14 @@ and advanced fields are folded under **Advanced options**.
 
 ## Requirements
 
-- **DeepSeek Harness** `0.2.2-rc.5` through `0.3.x` (`engines.dsh`
-  `>=0.2.2-rc.5 <0.4.0-0`) with its `@deepseek-ai/dsh-web`,
+- **DeepSeek Harness** `0.3.0-rc.3` through `0.3.x` (`engines.dsh`
+  `>=0.3.0-rc.3 <0.4.0-0`) with its `@deepseek-ai/dsh-web`,
   `@deepseek-ai/dsh-http-proxy`, `@deepseek-ai/dsh-tools` peers
-  (`>=0.2.2-rc.5 <0.4.0-0`) and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`).
+  (`>=0.3.0-rc.3 <0.4.0-0`) and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`).
   Node.js `>=24.9.0` is required by the plugin; DSH `0.3.0-rc.3` itself
   requires Node.js `^24.22.3 || >=26.13.1`. On DSH `0.3.0-rc.3`, the bundle
   patch overrides the built-in `chat` preset to allow `web_search` and
   `web_run` and disable `web_fetch` there.
-- **Transitional compatibility:** `0.1.3` is the last planned line supporting
-  DSH `0.2.x`; the next release after it requires DSH `>=0.3.0-rc.3 <0.4.0-0`
-  and removes the legacy compatibility code.
 - **A browser** for live pages or forced browser mode: either a running CDP
   endpoint or Playwright browser server, or an existing local Chrome/Chromium
   executable (configured by path or auto-detected in common system install
@@ -123,7 +120,7 @@ Playwright browser servers use `connectMode: endpoint` (`chromium.connect`); CDP
 endpoints use `connectMode: cdp` (`connectOverCDP`). `connectMode: auto` infers
 the protocol from the endpoint URL.
 
-The bundle patch disables the official host fetch tool while keeping search (DSH `0.2.x` compatibility is transitional in `0.1.3`):
+The bundle patch disables the official host fetch tool while keeping search:
 
 ```yaml
 - id: tool-web

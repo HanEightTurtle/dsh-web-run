@@ -133,6 +133,43 @@ test('testBrowser RPC validates its candidate config before launching anything',
   assert.equal(denied.error.code, 'forbidden')
 })
 
+test('settings route uses only the Connection RPC channel', () => {
+  let webRouteRegistrations = 0
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: {} },
+        webServer: { register() { webRouteRegistrations += 1; return () => {} } },
+        configEditor: {
+          entries: () => [],
+          configuration: () => [],
+          documentPath: 'profile-patch',
+          edit: async () => {},
+        },
+      })
+    },
+  }
+  registerSettingsRoute(ctx, { config: Config({}), Config, validateConfig, validateProxy })
+  assert.equal(webRouteRegistrations, 0)
+
+  let fallbackRoute = 0
+  let registered
+  const withRpc = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); registered = fn; return async () => {} } } },
+        webServer: { register() { fallbackRoute += 1; return () => {} } },
+        configEditor: { entries: () => [], configuration: () => [], documentPath: 'profile-patch', edit: async () => {} },
+      })
+    },
+  }
+  registerSettingsRoute(withRpc, { config: Config({}), Config, validateConfig, validateProxy })
+  assert.equal(typeof registered, 'function')
+  assert.equal(fallbackRoute, 0)
+})
+
 
 test('settings load and save the profile row through the config editor', async () => {
   const endpoint = 'http://127.0.0.1:9222'

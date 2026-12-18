@@ -26,8 +26,7 @@
 # bundle-patch mechanism) so Chat offers web_run instead of web_fetch.
 # Keep this list in sync with dsh-web-app/presets/chat.patch.yml in the target
 # DSH release. A user profile patch for preset-chat is applied later and
-# replaces this list. DSH 0.2.x has no preset-chat row; there this patch item
-# is skipped with a harmless "entry not found" warning.
+# replaces this list.
 - id: preset-chat
   name: '@deepseek-ai/dsh-agent-preset'
   config:

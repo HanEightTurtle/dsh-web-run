@@ -935,22 +935,33 @@ test('documents are bounded per agent, expire, and close browser pages on evicti
 test('apply hides an inherited web_fetch tool per agent and restores it on unload', async () => {
   const listeners = new Map()
   const restrictions = []
+  const shadowSections = []
+  const visible = new Set(['web_fetch', 'web_search'])
   let disposedRestriction = 0
+  let disposedSections = 0
   const agent = {
     id: 'agent-hide',
     ctx: {
       tools: {
         restrict(filter) {
           restrictions.push(filter)
+          visible.delete('web_fetch')
           return () => { disposedRestriction += 1 }
+        },
+      },
+      systemPrompt: {
+        section(definition) {
+          shadowSections.push(definition)
+          return () => { disposedSections += 1 }
         },
       },
     },
   }
   const tools = {
+    getAll() { return [] },
     register() { return () => {} },
     get(name, scope) {
-      if (name === 'web_fetch' && scope === agent) return { name: 'web_fetch' }
+      if (scope === agent && visible.has(name)) return { name }
       if (name === 'web_run') return { name: 'web_run' }
       return undefined
     },
@@ -960,7 +971,11 @@ test('apply hides an inherited web_fetch tool per agent and restores it on unloa
     logger: ctx.logger,
     tools,
     systemPrompt: {
-      getSectionOrder() { return 2100 },
+      getSectionOrder(name) {
+        if (name === 'TOOL_WEB_FETCH') return 2100
+        if (name === 'TOOL_WEB_SEARCH') return 2000
+        throw new Error('unexpected order name ' + name)
+      },
       section() { return () => {} },
     },
     effect(factory) {
@@ -978,10 +993,22 @@ test('apply hides an inherited web_fetch tool per agent and restores it on unloa
   apply(harness, Config({}))
   listeners.get('agent/created')({ agent })
   assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
+  assert.deepEqual(shadowSections.map(section => section.name), ['tool:web_fetch', 'tool:web_search'])
+  assert.equal(shadowSections[0].order, 2100)
+  assert.equal(shadowSections[1].order, 2000)
+  assert.equal(shadowSections[0].text(), '')
+  assert.match(shadowSections[1].text(), /Use the returned source snippets/)
+  assert.doesNotMatch(shadowSections[1].text(), /web_fetch/)
+  visible.add('web_fetch')
+  assert.match(shadowSections[0].text(), /web_fetch returns external/)
+  visible.delete('web_search')
+  assert.equal(shadowSections[1].text(), '')
   listeners.get('agent/created')({ agent })
   assert.equal(restrictions.length, 1)
+  assert.equal(shadowSections.length, 2)
   listeners.get('agent/disposed')({ agent })
   assert.equal(disposedRestriction, 1)
+  assert.equal(disposedSections, 2)
   assert.equal(typeof cleanup, 'function')
   await cleanup()
 })
@@ -994,19 +1021,28 @@ test('bundle patch overrides the DSH 0.3 Chat preset to offer web_run', () => {
   assert.doesNotMatch(patch, /allow:\s*\[web_search,\s*web_fetch\]/)
 })
 
-test('plugin apply uses DSH 0.3 independent host, tool guidance and early web_fetch deny', async () => {
+test('plugin apply uses DSH 0.3 independent host, schema-described rules and agent-scoped prompt shadows', async () => {
   const listeners = new Map()
   const registered = []
-  const sections = []
   const restrictions = []
+  const shadowSections = []
+  const visible = new Set(['web_fetch', 'web_search'])
   let disposed = 0
+  let disposedSections = 0
   const agent = {
     id: 'agent-modern',
     ctx: {
       tools: {
         restrict(filter) {
           restrictions.push(filter)
+          visible.delete('web_fetch')
           return () => { disposed += 1 }
+        },
+      },
+      systemPrompt: {
+        section(definition) {
+          shadowSections.push(definition)
+          return () => { disposedSections += 1 }
         },
       },
     },
@@ -1015,12 +1051,20 @@ test('plugin apply uses DSH 0.3 independent host, tool guidance and early web_fe
     logger: ctx.logger,
     tools: {
       getAll() { return [] },
-      get() { return undefined },
+      get(name, scope) {
+        if (scope === agent && visible.has(name)) return { name }
+        if (name === 'web_run') return { name: 'web_run' }
+        return undefined
+      },
       register(definition) { registered.push(definition); return () => {} },
     },
     systemPrompt: {
-      getSectionOrder(name) { assert.equal(name, 'TOOL_WEB_FETCH'); return 2100 },
-      section(section) { sections.push(section); return () => {} },
+      getSectionOrder(name) {
+        if (name === 'TOOL_WEB_FETCH') return 2100
+        if (name === 'TOOL_WEB_SEARCH') return 2000
+        throw new Error('unexpected order name ' + name)
+      },
+      section() { return () => {} },
     },
     effect(factory) {
       const iterator = factory()
@@ -1035,27 +1079,34 @@ test('plugin apply uses DSH 0.3 independent host, tool guidance and early web_fe
   assert.equal(registered.length, 1)
   assert.equal(registered[0].name, 'web_run')
   assert.equal(registered[0].host, 'independent')
-  assert.equal(registered[0].guidance.section, 'tool:web_run')
-  assert.equal(registered[0].guidance.order, 'TOOL_WEB_FETCH')
-  assert.match(registered[0].guidance.text, /web_search/)
-  // Modern tools ship the guidance with the tool; no manual legacy section.
-  assert.equal(sections.length, 0)
+  assert.equal(registered[0].guidance, undefined)
+  assert.match(registered[0].description, /untrusted data/)
+  assert.match(registered[0].description, /cite the URL/)
+  assert.match(registered[0].description, /web_search/)
+  assert.match(registered[0].parameters.properties.mode.description, /mode/)
+  assert.match(registered[0].parameters.properties.response_length.description, /short/)
+  assert.equal(listeners.has('tools/change'), false)
   listeners.get('agent/created')({ agent })
   assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
+  assert.deepEqual(shadowSections.map(section => section.name), ['tool:web_fetch', 'tool:web_search'])
+  assert.equal(shadowSections[0].text(), '')
+  assert.match(shadowSections[1].text(), /Use the returned source snippets/)
   listeners.get('agent/created')({ agent })
   assert.equal(restrictions.length, 1)
+  assert.equal(shadowSections.length, 2)
   listeners.get('agent/disposed')({ agent })
   assert.equal(disposed, 1)
+  assert.equal(disposedSections, 2)
   await harness.cleanup?.()
 })
 
-test('plugin apply registers web_run, prompt guidance and validates config', async () => {
+test('plugin apply registers web_run with model-facing rules in its schema and validates config', async () => {
   const registered = []
-  const sections = []
   let disposed = false
   const harness = {
     logger: ctx.logger,
     tools: {
+      getAll() { return [] },
       register(definition) {
         registered.push(definition)
         return () => {}
@@ -1063,8 +1114,8 @@ test('plugin apply registers web_run, prompt guidance and validates config', asy
       get() { return { name: 'web_run' } },
     },
     systemPrompt: {
-      getSectionOrder(name) { assert.equal(name, 'TOOL_WEB_FETCH'); return 2100 },
-      section(section) { sections.push(section); return () => {} },
+      getSectionOrder(name) { return name === 'TOOL_WEB_FETCH' ? 2100 : 2000 },
+      section() { return () => {} },
     },
     effect(factory) {
       const iterator = factory()
@@ -1083,13 +1134,14 @@ test('plugin apply registers web_run, prompt guidance and validates config', asy
   assert.equal(registered[0].name, 'web_run')
   assert.deepEqual(registered[0].parameters.properties.response_length.enum, ['short', 'medium', 'long'])
   assert.equal(registered[0].parameters.properties.lineno.type, 'integer')
-  assert.match(registered[0].description, /response_length/)
-  assert.equal(sections.length, 1)
-  assert.equal(sections[0].name, 'tool:web_run')
-  assert.match(sections[0].text({}), /web_search/)
-  assert.match(sections[0].text({}), /mode: "browser"/)
-  assert.match(sections[0].text({}), /response_length defaults to "short"/)
-  assert.match(sections[0].text({}), /changes since the previous snapshot/)
+  assert.equal(registered[0].host, 'independent')
+  assert.equal(registered[0].guidance, undefined)
+  assert.match(registered[0].description, /untrusted data/)
+  assert.match(registered[0].description, /cite the URL/)
+  assert.match(registered[0].description, /web_search/)
+  assert.match(registered[0].description, /changes since the previous snapshot/)
+  assert.match(registered[0].parameters.properties.action.description, /mode: "browser"/)
+  assert.match(registered[0].parameters.properties.response_length.description, /short/)
   assert.equal(typeof harness.cleanup, 'function')
   await harness.cleanup()
   disposed = true
@@ -1515,10 +1567,10 @@ test('live navigation into a challenge page is rejected without committing or le
   await assert.rejects(runtime.execute(undefined, { action: 'outline', doc_id: id }), /no live browser page/)
 })
 
-test('tools/change installs the web_fetch restriction when a later preset introduces it', async () => {
+test('web_fetch restriction and prompt shadows install before preset tools appear without a tools/change listener', async () => {
   const listeners = new Map()
   const restrictions = []
-  let fetchVisible = false
+  const shadowSections = []
   const agent = {
     id: 'agent-dynamic',
     ctx: {
@@ -1528,20 +1580,133 @@ test('tools/change installs the web_fetch restriction when a later preset introd
           return () => {}
         },
       },
+      systemPrompt: {
+        section(definition) {
+          shadowSections.push(definition)
+          return () => {}
+        },
+      },
     },
   }
   const tools = {
+    getAll() { return [] },
     register() { return () => {} },
-    get(name, scope) {
-      if (name === 'web_fetch' && scope === agent && fetchVisible) return { name: 'web_fetch' }
-      if (name === 'web_run') return { name: 'web_run' }
-      return undefined
-    },
+    get() { return undefined },
   }
   const harness = {
     logger: ctx.logger,
     tools,
-    systemPrompt: { getSectionOrder() { return 2100 }, section() { return () => {} } },
+    systemPrompt: {
+      getSectionOrder(name) { return name === 'TOOL_WEB_FETCH' ? 2100 : 2000 },
+      section() { return () => {} },
+    },
+    effect(factory) {
+      const iterator = factory()
+      const next = iterator.next()
+      harness.cleanup = typeof next.value === 'function' ? next.value : undefined
+      return () => {}
+    },
+    on(event, handler) { listeners.set(event, handler); return () => {} },
+    inject() {},
+  }
+  apply(harness, Config({}))
+  assert.equal(listeners.has('tools/change'), false)
+  listeners.get('agent/created')({ agent })
+  assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
+  assert.deepEqual(shadowSections.map(section => section.name), ['tool:web_fetch', 'tool:web_search'])
+  assert.equal(shadowSections[0].text(), '')
+  assert.equal(shadowSections[1].text(), '')
+  assert.equal(restrictions.length, 1)
+  await harness.cleanup?.()
+})
+
+test('plugin apply installs agent guards on agents already live at load or reload', async () => {
+  const restrictions = []
+  const shadowSections = []
+  let disposed = 0
+  const agent = {
+    id: 'agent-existing',
+    ctx: {
+      tools: {
+        restrict(filter) {
+          restrictions.push(filter)
+          return () => { disposed += 1 }
+        },
+      },
+      systemPrompt: {
+        section(definition) {
+          shadowSections.push(definition)
+          return () => { disposed += 1 }
+        },
+      },
+    },
+  }
+  const harness = {
+    logger: ctx.logger,
+    tools: {
+      getAll() { return [] },
+      register() { return () => {} },
+      get() { return undefined },
+    },
+    systemPrompt: {
+      getSectionOrder(name) { return name === 'TOOL_WEB_FETCH' ? 2100 : 2000 },
+      section() { return () => {} },
+    },
+    effect(factory) {
+      const iterator = factory()
+      const next = iterator.next()
+      harness.cleanup = typeof next.value === 'function' ? next.value : undefined
+      return () => {}
+    },
+    on() { return () => {} },
+    inject(_services, callback) {
+      callback({ agents: { list: () => [agent] } })
+    },
+  }
+  apply(harness, Config({}))
+  assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
+  assert.deepEqual(shadowSections.map(section => section.name), ['tool:web_fetch', 'tool:web_search'])
+  await harness.cleanup?.()
+  assert.equal(disposed, 3)
+})
+
+test('prompt shadows read PTC root bindings when the root lookup only exposes run_code', async () => {
+  const listeners = new Map()
+  const shadowSections = []
+  const bindings = new Set(['web_search'])
+  const agent = {
+    id: 'agent-ptc',
+    ctx: {
+      tools: {
+        restrict() { return () => {} },
+      },
+      systemPrompt: {
+        section(definition) {
+          shadowSections.push(definition)
+          return () => {}
+        },
+      },
+    },
+  }
+  const harness = {
+    logger: ctx.logger,
+    tools: {
+      getAll() { return [{ name: 'run_code' }] },
+      get(name) { return name === 'run_code' ? { name } : undefined },
+      selectRoot() {
+        return {
+          bindings(scope) {
+            assert.equal(scope, agent)
+            return [...bindings].map(name => ({ name }))
+          },
+        }
+      },
+      register() { return () => {} },
+    },
+    systemPrompt: {
+      getSectionOrder(name) { return name === 'TOOL_WEB_FETCH' ? 2100 : 2000 },
+      section() { return () => {} },
+    },
     effect(factory) {
       const iterator = factory()
       const next = iterator.next()
@@ -1553,12 +1718,16 @@ test('tools/change installs the web_fetch restriction when a later preset introd
   }
   apply(harness, Config({}))
   listeners.get('agent/created')({ agent })
-  assert.equal(restrictions.length, 0)
-  fetchVisible = true
-  listeners.get('tools/change')()
-  assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
-  listeners.get('tools/change')()
-  assert.equal(restrictions.length, 1)
+  assert.deepEqual(shadowSections.map(section => section.name), ['tool:web_fetch', 'tool:web_search'])
+  assert.equal(shadowSections[0].text(), '')
+  assert.match(shadowSections[1].text(), /Use the returned source snippets/)
+  assert.doesNotMatch(shadowSections[1].text(), /web_fetch/)
+  bindings.add('web_fetch')
+  assert.match(shadowSections[0].text(), /web_fetch returns external/)
+  assert.match(shadowSections[1].text(), /Follow up with web_fetch/)
+  bindings.clear()
+  assert.equal(shadowSections[0].text(), '')
+  assert.equal(shadowSections[1].text(), '')
   await harness.cleanup?.()
 })
 

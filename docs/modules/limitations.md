@@ -8,10 +8,16 @@ This page carries the operational limits of `web_run`. Architecture and lifecycl
   `web_search` and `web_run` and disable `web_fetch`; DSH preset overrides do
   not merge future built-in list changes, so a later DSH release that changes
   the Chat preset needs this copy updated, and a user profile patch keyed by
-  `preset-chat` wins over it. On DSH `0.2.2-rc.5`, which has no `chat` preset,
-  the patch item is skipped with a harmless `patch: entry "preset-chat" not
-  found` warning. DSH `0.2.x` support is transitional in `0.1.3`; the next
-  release drops it and removes that warning expectation.
+  `preset-chat` wins over it.
+- **Prompt guidance shadows mirror DSH 0.3.0-rc.3 `dsh-tool-web` wording and
+  scoping.** That package decides `tool:web_fetch` and `tool:web_search`
+  visibility from its own Agent tool registry rather than the resolved tool
+  scope, so the plugin shadows both sections on each agent scope with the
+  official strings (empty while hidden, search-only for `web_search` once fetch
+  is hidden). Shadow visibility reads resolved tools and, for PTC roots, the
+  selected root's `bindings()` through the ToolsService root lookup. A later
+  DSH release that changes the section names, strings or root API needs this
+  copy updated; unloading the plugin restores the official sections and tool.
 - No screenshot/image action is implemented; results are text and bounded
   document state.
 - An endpoint started by someone else is only as stealthy as that browser.

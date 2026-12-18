@@ -53,8 +53,10 @@ Search is deliberately not part of `web_run`: use the official `web_search` to
 discover URLs, then `web_run` to open them. The bundle's `cordis.patch.yml`
 disables the host `web_fetch` tool (`@deepseek-ai/dsh-tool-web` `fetch: false`,
 `search: true`), and the plugin also hides an inherited `web_fetch` tool per
-agent so presets in the Web app lose it as well; unloading the plugin restores
-it.
+agent and shadows the official `web_fetch`/`web_search` prompt guidance that
+`dsh-tool-web` would otherwise keep for a hidden fetch tool, so presets in the
+Web app lose both the tool and its guidance; unloading the plugin restores
+them.
 
 Loopback, private, link-local and shared (carrier-grade NAT) destinations are
 blocked by default in both tiers, including redirects and browser subresources;
@@ -98,16 +100,12 @@ Current state, architecture, module and code constraints are in [docs/README.md]
 
 ## Requirements
 
-- DeepSeek Harness `0.2.2-rc.5` through `0.3.0-rc.3` (manifest `engines.dsh`
-  `>=0.2.2-rc.5 <0.4.0-0`) with the `@deepseek-ai/dsh-web`,
+- DeepSeek Harness `0.3.0-rc.3` through `0.3.x` (manifest `engines.dsh`
+  `>=0.3.0-rc.3 <0.4.0-0`) with the `@deepseek-ai/dsh-web`,
   `@deepseek-ai/dsh-http-proxy`, `@deepseek-ai/dsh-tools` peers
-  (`>=0.2.2-rc.5 <0.4.0-0`) and `@deepseek-ai/schemastery`
+  (`>=0.3.0-rc.3 <0.4.0-0`) and `@deepseek-ai/schemastery`
   (`>=3.19.0 <4.0.0`). The plugin requires Node.js `>=24.9.0`; DSH `0.3.0-rc.3`
   itself requires Node.js `^24.22.3 || >=26.13.1`.
-- **Transitional compatibility:** `0.1.3` is the last planned line supporting
-  DSH `0.2.2-rc.5`; the next release after it drops DSH `0.2.x`, narrows the
-  manifest and peer ranges to `>=0.3.0-rc.3 <0.4.0-0`, and removes the legacy
-  tool-registry/system-prompt compatibility path.
 - On DSH `0.3.0-rc.3`, the bundle patch also overrides the built-in `chat`
   preset's plugin list so Chat allows `web_search` and `web_run` and disables
   `web_fetch` there. A profile-level `preset-chat` override replaces that whole
@@ -136,9 +134,8 @@ dsh-web-run
 ```
 
 Use the Plugins page or `install_bundle` for a managed install; in DSH
-`0.2.2-rc.5` and `0.3.0-rc.3`, `dsh plugin add` also installs the package and
-adds a newly installed bundle to the profile's selected bundle list. Available
-versions:
+`0.3.0-rc.3`, `dsh plugin add` also installs the package and adds a newly
+installed bundle to the profile's selected bundle list. Available versions:
 
 ```sh
 npm view dsh-web-run version
@@ -205,4 +202,4 @@ skipped.
 
 ## License
 
-MIT. Current version: `0.1.3`.
+MIT. Current version: `0.2.0`.

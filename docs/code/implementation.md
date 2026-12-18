@@ -4,7 +4,7 @@
 
 | File | Role |
 | --- | --- |
-| `index.js` | Plugin exports, config schema (`Config`), defaults, `apply`, transitional dual DSH tool-registry compatibility and dynamic `web_fetch` hiding |
+| `index.js` | Plugin exports, config schema (`Config`), defaults, `apply`, DSH 0.3 host declaration, per-agent `web_fetch` restriction and prompt-section shadows |
 | `lib/web-run.js` | `web_run` tool registration/dispatch, document store, per-document bounds, action coordination |
 | `lib/document.js` | Stored document model, Markdown conversion, headers/links/preview/read ranges, change snapshots |
 | `lib/http-tier.js` | HTTP tier request, redirects, proxy policy, preprocessing and caps |
@@ -19,7 +19,7 @@
 
 ## Invariants
 
-- `web_run` never implements search; `web_search` stays official and enabled. The official `web_fetch` tool is disabled at bundle level and hidden per agent; unloading the plugin restores it. DSH 0.3 tools receive `host: 'independent'`, `ToolDefinition.guidance`, and an unconditional per-agent `restrict({ deny: ['web_fetch'] })`; DSH 0.2.x keeps the legacy `systemPrompt.section`/`toolSet` path and only restricts when `web_fetch` is visible. The legacy branch (`legacyToolRegistry` in `index.js`) is transitional in `0.1.3`: the next release removes it, narrows `engines.dsh`/DSH peers to `>=0.3.0-rc.3 <0.4.0-0`, and deletes the legacy tests.
+- `web_run` never implements search; `web_search` stays official and enabled. The official `web_fetch` tool is disabled at bundle level and hidden per agent; unloading the plugin restores it. `web_run` declares `host: 'independent'` and keeps its model-facing rules in its description and parameter descriptions (no `ToolDefinition.guidance`). As soon as an agent is known (including agents already live at plugin load/reload), its scope gets an unconditional `restrict({ deny: ['web_fetch'] })` plus `systemPrompt.section` shadows for `tool:web_fetch` and `tool:web_search`; the deny survives later tools and preset switches, so no `tools/change` listener is registered. Shadow visibility checks the resolved tool first and falls back to the selected PTC root's effective bindings when `ctx.tools.get()` exposes only `run_code`. Unloading or agent disposal releases every restriction and section.
 - Static HTTP documents only support `open`/`outline`/`find`/`read_range`/`close`; interactive actions on them fail with an error telling the model to reopen with `mode: "browser"`, never pretending to click.
 - `mode: "auto"` escalates on the same classification evidence as the HTTP tier; transport failures that are not DNS/refused/certificate may escalate, while DNS/refused/certificate/unsupported media/charset/cap errors return the original error with short diagnostic; raw details stay in `cause` and debug logs.
 - `response_length` scales budgets per call without exceeding configured ceilings; `open`, outline, find, read_range, snapshot and action deltas all stay bounded; a cut `read_range` line/range gives continuation info or an actionable error.
@@ -31,7 +31,7 @@
 - Navigation timeout returns rendered page only when a final main-frame HTTP response arrived, URL is not `about:blank`, and the document is more than a loading/empty shell; response status is preserved. Snapshot retried/rejected when URL/document-generation/navigation sequence changes mid-read.
 - Live page refs are per-document identity scoped to a generation token; refs are reassigned after every action; same-URL actions return bounded heading/control delta (or "unchanged" keeping refs valid); same-URL reload returns full snapshot; duplicate headings paired by occurrence.
 - Documents are bounded per agent/session by count (`maxDocuments`) and TTL (`documentTtlMs`, active timer sweep), live pages globally by `maxLiveSessions`; concurrency bounded by `maxBrowserConcurrency` (FIFO); idle browser/profile/bridge closed after `browserIdleTimeoutMs`; agent disposal closes its documents/pages; plugin unload closes owned resources but leaves external default context and its pages.
-- Classifier/settings RPC require owner admission (`connection.admit`); only explicit save writes profile through `configEditor` and restarts plugin; settings source/target share one draft.
+- Classifier/settings RPC require owner admission (`connection.rpc.handle` authenticates the channel and the handler checks the owner Peer); only explicit save writes profile through `configEditor` and restarts plugin; settings source/target share one draft.
 
 ## Tests
 
@@ -52,7 +52,7 @@ validation, rejected-refresh non-commit and ref invalidation, non-content HTML
 stripping with raw-text/RCDATA/template semantics, capacity-error diagnostics,
 long-line and exact character-budget continuation, document store bounds,
 HTTP-vs-browser mode rules, settings load/save, dynamic `web_fetch` hiding
-(including the DSH 0.3 guidance/host/early-deny path),
+(including the DSH 0.3 host declaration, schema-described rules, per-agent early deny and prompt-section shadows, and existing-agent installation on load/reload, plus the Connection-RPC-only settings route),
 ordinary persistent local profiles and `userDataDir`, normal endpoint default
 context reuse, isolated-context opt-in, endpoint override rejection, ordinary
 browser proxy ignore vs isolated proxy application, per-request proxy
