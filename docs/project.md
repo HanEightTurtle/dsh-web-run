@@ -14,7 +14,7 @@ Static HTTP documents only support `open`, `outline`, `find`, `read_range` and `
 
 ## Current state and host baseline
 
-- Package version: `0.2.0` (`package.json`; `package-lock.json` root version must match). Runtime code and client do not export a version.
+- Package version: `0.2.1` (`package.json`; `package-lock.json` root version must match). Runtime code and client do not export a version.
 - DSH baseline: `0.3.0-rc.3` through `0.3.x` (`engines.dsh` `>=0.3.0-rc.3 <0.4.0-0`) with peers `@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-web`, `@deepseek-ai/dsh-http-proxy` (`>=0.3.0-rc.3 <0.4.0-0`) and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`), all non-optional; Node.js `>=24.9.0` for the plugin, while DSH `0.3.0-rc.3` itself requires `^24.22.3 || >=26.13.1`.
 - DSH tool-registry integration: `web_run` declares `host: 'independent'` and puts its model-facing rules in its description and parameter descriptions (no `ToolDefinition.guidance` section). Per-agent `restrict({ deny: ['web_fetch'] })` is installed unconditionally because unknown deny names are accepted and it survives later preset tools and preset switches, without a `tools/change` listener. Because `dsh-tool-web` decides its prompt sections from its own Agent registry rather than the resolved tool scope, the same agent scope shadows `tool:web_fetch` and `tool:web_search` so no hidden-tool guidance leaks into the prompt. The bundle patch overrides the DSH 0.3 `preset-chat` row so Chat allows `web_search` and `web_run` and disables `web_fetch`.
 - Runtime dependencies: `impit`, `patchright`, `turndown`, `@joplin/turndown-plugin-gfm`, `@mixmark-io/domino` (patchright includes the Playwright client; do not add `playwright-core`).
