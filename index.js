@@ -312,7 +312,7 @@ export function validateConfig(config) {
 
 /** Build the model-facing web_run tool definition. */
 function createWebRunTool(runtime, config) {
-  return defineTool({
+  const tool = defineTool({
     name: 'web_run',
     description: [
       'Browse a web page with token-efficient document operations.',
@@ -419,6 +419,17 @@ function createWebRunTool(runtime, config) {
       return await runtime.execute(exec.agent, args, exec.signal)
     },
   })
+  // DSH 0.3.0 reads both fields from the ToolDefinition; older versions ignore
+  // them, and `apply` registers the legacy system-prompt section instead.
+  // `host: 'independent'` keeps web_run callable on non-local execution hosts.
+  // The legacy section is transitional and goes away with DSH 0.2.x support.
+  tool.host = 'independent'
+  tool.guidance = {
+    section: 'tool:web_run',
+    order: 'TOOL_WEB_FETCH',
+    text: SYSTEM_PROMPT,
+  }
+  return tool
 }
 
 /**
@@ -431,15 +442,22 @@ function createWebRunTool(runtime, config) {
 export function apply(ctx, config) {
   validateConfig(config)
   const runtime = new WebRunRuntime(ctx, config)
+  // Transitional 0.1.3 compatibility: DSH 0.2.x used step-time toolSet views
+  // and definitions()/schemas(); DSH 0.3.x uses getAll()/setRoot()/include().
+  // Remove this branch and the guard in hideOfficialFetch when support for
+  // DSH 0.2.x is dropped after 0.1.3.
+  const legacyToolRegistry = typeof ctx.tools?.getAll !== 'function'
   ctx.tools.register(createWebRunTool(runtime, config))
-  const sectionOrder = typeof ctx.systemPrompt?.getSectionOrder === 'function'
-    ? ctx.systemPrompt.getSectionOrder('TOOL_WEB_FETCH')
-    : 2100
-  ctx.systemPrompt.section({
-    name: 'tool:web_run',
-    order: sectionOrder,
-    text: ({ scope, toolSet }) => ctx.tools.get('web_run', scope, toolSet) === undefined ? '' : SYSTEM_PROMPT,
-  })
+  if (legacyToolRegistry) {
+    const sectionOrder = typeof ctx.systemPrompt?.getSectionOrder === 'function'
+      ? ctx.systemPrompt.getSectionOrder('TOOL_WEB_FETCH')
+      : 2100
+    ctx.systemPrompt.section({
+      name: 'tool:web_run',
+      order: sectionOrder,
+      text: ({ scope, toolSet }) => ctx.tools.get('web_run', scope, toolSet) === undefined ? '' : SYSTEM_PROMPT,
+    })
+  }
 
   // The shipped Web app composes `web_fetch` per agent preset rather than on a
   // host row, so disabling only the host `tool-web` row does not hide it there.
@@ -454,7 +472,11 @@ export function apply(ctx, config) {
     if (agent === null || typeof agent !== 'object') return
     if (hiddenFetch.has(agent) || refreshing.has(agent)) return
     try {
-      if (ctx.tools.get('web_fetch', agent) === undefined) return
+      // Older ToolsService rejects deny names that are not registered yet, so
+      // only restrict when the tool is visible. DSH 0.3.0 allows denying a
+      // name before a preset provider adds it (including under PTC roots,
+      // where ctx.tools.get() only exposes run_code).
+      if (legacyToolRegistry && ctx.tools.get('web_fetch', agent) === undefined) return
       refreshing.add(agent)
       let dispose
       try {

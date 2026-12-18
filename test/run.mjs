@@ -57,7 +57,7 @@ const PEERS = ['dsh-web', 'dsh-http-proxy', 'schemastery', 'dsh-tools']
 /** Copy the package sources (never node_modules) into `target`. */
 async function stage(target) {
   for (const entry of await readdir(root)) {
-    if (entry === 'node_modules' || entry === 'package-lock.json' || entry === '.git' || entry === 'AGENTS.md') continue
+    if (entry === 'node_modules' || entry === 'package-lock.json' || entry === '.git' || entry === 'AGENTS.md' || entry === '.local' || entry === 'temp' || entry === '.codegraph') continue
     await cp(join(root, entry), join(target, entry), { recursive: true })
   }
   // Runtime dependencies under test (impit, patchright, turndown, domino)
@@ -69,8 +69,16 @@ async function stage(target) {
   }
   const scope = join(target, 'node_modules', '@deepseek-ai')
   await mkdir(scope, { recursive: true })
+  const fromInstall = installDir === undefined ? undefined : createRequire(join(installDir, 'package.json'))
   for (const peer of PEERS) {
-    const from = installDir === undefined ? undefined : join(installDir, 'node_modules', '@deepseek-ai', peer)
+    let from
+    if (fromInstall !== undefined) {
+      try {
+        from = dirname(fromInstall.resolve(`@deepseek-ai/${peer}/package.json`))
+      } catch {
+        // Fall through to the next peer or the staged node_modules copy.
+      }
+    }
     if (from === undefined || !existsSync(from)) continue
     const to = join(scope, peer)
     // The copy may already carry the linked peers of the working checkout.

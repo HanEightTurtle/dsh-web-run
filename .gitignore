@@ -27,5 +27,7 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Private agent instructions
+# Private agent instructions and local maintenance
+/temp/
+/.local/
 AGENTS.md

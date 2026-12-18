@@ -24,6 +24,7 @@ if (typeof pkg.name !== 'string' || pkg.name.length === 0) fail('package.json na
 if (pkg.private === true) fail('package.json must not be private for npm publishing')
 if (typeof pkg.version !== 'string' || !/^\d+\.\d+\.\d+/.test(pkg.version)) fail('package.json version is not semver')
 if (pkg.type !== 'module') fail('package.json type must be module')
+if (typeof pkg.engines?.dsh !== 'string' || pkg.engines.dsh.trim() === '') fail('package.json engines.dsh is missing')
 if (typeof pkg.description !== 'string' || pkg.description.trim() === '') fail('package.json description is missing')
 if (pkg.license !== 'MIT') fail('package.json license must be MIT')
 if (!pkg.repository?.url?.includes(pkg.name)) fail('package.json repository URL does not point at this package')

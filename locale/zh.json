@@ -2,6 +2,6 @@
   "meta": {
     "title": "网页运行",
     "description": "节省 token 的 web_run 工具：把页面作为 HTTP 静态文档打开，用 outline/find/read_range 读取；或打开 patchright 浏览器活页面，支持 click/type/press/scroll/back/forward/reload。浏览器页面默认使用普通持久化或端点默认上下文，也可选隔离匿名上下文。关闭官方 web_fetch 工具并保留 web_search；默认拦截内网地址，文档与浏览器状态有界。",
-    "detail": "docs/DETAIL.md"
+    "detail": "docs/README.md"
   }
 }

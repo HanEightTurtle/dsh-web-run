@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
@@ -983,6 +984,69 @@ test('apply hides an inherited web_fetch tool per agent and restores it on unloa
   assert.equal(disposedRestriction, 1)
   assert.equal(typeof cleanup, 'function')
   await cleanup()
+})
+
+test('bundle patch overrides the DSH 0.3 Chat preset to offer web_run', () => {
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patch, /- id: preset-chat/)
+  assert.match(patch, /allow:\s*\[web_search,\s*web_run\]/)
+  assert.match(patch, /fetch:\s*false/)
+  assert.doesNotMatch(patch, /allow:\s*\[web_search,\s*web_fetch\]/)
+})
+
+test('plugin apply uses DSH 0.3 independent host, tool guidance and early web_fetch deny', async () => {
+  const listeners = new Map()
+  const registered = []
+  const sections = []
+  const restrictions = []
+  let disposed = 0
+  const agent = {
+    id: 'agent-modern',
+    ctx: {
+      tools: {
+        restrict(filter) {
+          restrictions.push(filter)
+          return () => { disposed += 1 }
+        },
+      },
+    },
+  }
+  const harness = {
+    logger: ctx.logger,
+    tools: {
+      getAll() { return [] },
+      get() { return undefined },
+      register(definition) { registered.push(definition); return () => {} },
+    },
+    systemPrompt: {
+      getSectionOrder(name) { assert.equal(name, 'TOOL_WEB_FETCH'); return 2100 },
+      section(section) { sections.push(section); return () => {} },
+    },
+    effect(factory) {
+      const iterator = factory()
+      const next = iterator.next()
+      if (typeof next.value === 'function') harness.cleanup = next.value
+      return () => {}
+    },
+    on(event, handler) { listeners.set(event, handler); return () => {} },
+    inject() {},
+  }
+  apply(harness, Config({}))
+  assert.equal(registered.length, 1)
+  assert.equal(registered[0].name, 'web_run')
+  assert.equal(registered[0].host, 'independent')
+  assert.equal(registered[0].guidance.section, 'tool:web_run')
+  assert.equal(registered[0].guidance.order, 'TOOL_WEB_FETCH')
+  assert.match(registered[0].guidance.text, /web_search/)
+  // Modern tools ship the guidance with the tool; no manual legacy section.
+  assert.equal(sections.length, 0)
+  listeners.get('agent/created')({ agent })
+  assert.deepEqual(restrictions, [{ deny: ['web_fetch'] }])
+  listeners.get('agent/created')({ agent })
+  assert.equal(restrictions.length, 1)
+  listeners.get('agent/disposed')({ agent })
+  assert.equal(disposed, 1)
+  await harness.cleanup?.()
 })
 
 test('plugin apply registers web_run, prompt guidance and validates config', async () => {

@@ -1,62 +1,30 @@
-# Web run
+# Architecture-level description
 
-`dsh-web-run` adds one model-facing tool, `web_run`, and disables the official
-`web_fetch` tool from `@deepseek-ai/dsh-tool-web`. The official `web_search`
-tool stays enabled and is the discovery step of the intended workflow:
+## Plugin and DSH boundary
+
+`dsh-web-run` adds one model-facing tool, `web_run`, and disables the official `web_fetch` tool from `@deepseek-ai/dsh-tool-web`. The official `web_search` tool stays enabled and is the discovery step of the intended workflow:
 
 ```text
 web_search → take source URLs → web_run open → outline / find / read_range (or browser actions)
 ```
 
-`web_run` never implements search itself, so there is no second search stack.
-The bundle patch disables the host `tool-web` fetch tool (`fetch: false`,
-`search: true`), and the plugin also hides an inherited `web_fetch` tool per
-agent so the shipped Web app presets lose it too; unloading the plugin restores
-it. `web_search` is never touched.
+`web_run` never implements search itself, so there is no second search stack. The bundle patch disables the host `tool-web` fetch tool (`fetch: false`, `search: true`), overrides DSH 0.3's `preset-chat` allow list to offer `web_search` and `web_run` with `fetch: false`, and the plugin also hides an inherited `web_fetch` tool per agent so the other shipped Web app presets lose it too; unloading the plugin restores it. `web_search` is never touched. On DSH `0.3.0-rc.3` the per-agent deny is installed unconditionally (unknown deny names are accepted, covering presets and PTC roots) and the tool carries `host: 'independent'` plus `ToolDefinition.guidance`; on DSH `0.2.2-rc.5` the plugin uses the legacy `systemPrompt.section` with the step `toolSet` view and checks that `web_fetch` is visible before calling `restrict`. The DSH 0.2.x branch is transitional in `0.1.3` and is removed with DSH 0.2.x support in the next release.
 
-Its `open` action has three modes:
+The model-facing modes, actions, parameters and result bounds are documented in [modules/actions-and-results.md](modules/actions-and-results.md).
 
-| Mode | What happens | Allowed actions |
+## Components and modules
+
+| Component | Source | Responsibility |
 | --- | --- | --- |
-| `http` | Impersonated anonymous HTTP fetch; the page is converted to a static Markdown document with headings and links. | `open`, `outline`, `find`, `read_range`, `close` |
-| `browser` | Directly opens a live patchright Chromium page and keeps its context alive. | all actions: `open`, `outline`, `find`, `read_range`, `click`, `type`, `press`, `scroll`, `back`, `forward`, `reload`, `close` |
-| `auto` | Tries fast HTTP first. Reuses `classify.js` evidence: bot challenges, SPA/JavaScript shells, or transport failures that a browser may get past open a live browser page instead. Ordinary documents stay static HTTP. | depends on the resulting document tier |
+| Tool lifecycle | `index.js`, `lib/web-run.js` | `Config` schema, tool registration, document store, actions, tool hiding |
+| HTTP tier | `lib/http-tier.js`, `lib/document.js`, `lib/fetch-utils.js` | Impersonated HTTP fetch, HTML preprocessing, Markdown document model and bounds |
+| Browser tier | `lib/browser.js` | Local/persistent/endpoint/isolated contexts, routing, snapshots, action helpers, lifecycle |
+| Classification/policy | `lib/classify.js`, `lib/policy.js` | Challenge/shell detection, destination validation, media/charset policy |
+| Proxy routing | `lib/proxy-bridge.js`, `lib/proxy-test.js` | Loopback policy bridge; settings proxy/browser probes |
+| Settings | `lib/settings-rpc.js`, `client.js` | `/web-run-rpc`, settings page draft/save and probe controls |
+| Manifest/docs checks | `scripts/check-manifest.mjs` | Version/files/exports/peer/locale/icons/awesome entry checks |
 
-Every action accepts `response_length` (`"short"`, `"medium"` or `"long"`,
-default `"short"`). It scales output budgets for that call — headings,
-links/controls, open preview, find matches/snippets and `read_range`
-lines/characters — without exceeding the configured ceilings. `short` keeps the
-default footprint small; pass `medium` or `long` only when a short result is
-insufficient.
-
-Calling `click`, `type`, `press`, `scroll`, `back`, `forward` or `reload` on a
-static HTTP document throws an error explaining that the URL must be reopened
-with `mode: "browser"`; it never pretends to click a downloaded page.
-
-Open **Plugins → Web run** to configure the browser backend and limits. The
-page reads the running row config and saves a validated candidate through the
-profile's configEditor; the plugin restarts after a save. The basic form shows
-browser source (`auto`, `local`, or `endpoint`), an **Auto browser target**
-selector (`local` or `endpoint`) when the source is `auto`, the **Use isolated
-anonymous context** toggle, the matching local executable path plus profile
-directory (when not isolated) or connection protocol/endpoint fields, and the
-HTTP(S) proxy. Source and target fields share one draft, so switching between
-`auto`, `local` and `endpoint` keeps already filled local and endpoint values
-without clearing the other side. When the isolated-context toggle is off, the
-proxy row is disabled/greyed with an explanation: ordinary browser pages keep
-the persistent profile or endpoint context's own proxy settings and ignore the
-configured value (HTTP static fetches still use it), and enabling isolated mode
-makes the field editable and effective for browser contexts. The proxy row has
-a **Test** button that probes reachability from the DSH Host process, and the
-visible local/endpoint row has a **Test browser** button that connects/launches
-the configured browser and renders a trivial probe document. When the test must
-create a context it uses an isolated probe context (and a temporary profile for
-local ordinary launches) so it does not contend with a running instance for
-`userDataDir`; on an endpoint that already exposes a default context it just
-opens and closes a probe page there without modifying that context. All limits
-and advanced fields are folded under **Advanced options**.
-
-## `web_run` actions and result bounds
+## Component and action surface
 
 Document results (`open`, `outline`, and live action snapshots) start with
 `doc_id=<id> (http|browser, ...)`, the final URL and title. Every result that
@@ -392,208 +360,3 @@ main-frame HTTP response arrived (not an intermediate redirect), the committed
 page URL is not `about:blank`, and the document has more than a loading/empty
 shell; the response's real status is kept. A navigation with no HTTP response is
 reported as a browser failure rather than fabricated as HTTP 200.
-
-## Requirements
-
-- **DeepSeek Harness** `0.2.2-rc.5` with its `@deepseek-ai/dsh-web`,
-  `@deepseek-ai/dsh-http-proxy`, `@deepseek-ai/dsh-tools` and
-  `@deepseek-ai/schemastery` peers, and Node.js `>=24.9.0`.
-- **A browser** for live pages or forced browser mode: either a running CDP
-  endpoint or Playwright browser server, or an existing local Chrome/Chromium
-  executable (configured by path or auto-detected in common system install
-  locations and per-user Windows paths). Static HTTP documents never need one.
-  A Playwright browser server and the bundled client should use a compatible
-  Playwright version (this bundle pins the patchright/Playwright 1.62 line,
-  matching DSH's bundled Playwright gateway).
-- Runtime npm dependencies: `impit`, `patchright`, `turndown`,
-  `@joplin/turndown-plugin-gfm`, `@mixmark-io/domino`.
-
-## Configuration
-
-Set fields under the `web-run` row in the profile patch. Every field has a
-default.
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `browserSource` | `auto` | `auto` follows `autoTarget`; `local` forces local launch and ignores endpoint sources; `endpoint` requires an endpoint. Switching source keeps the other source fields stored for later reuse. |
-| `autoTarget` | `endpoint` | Target for `browserSource: auto`: `endpoint` uses `browserEndpoint` or `$DSH_BROWSER_ENDPOINT` and falls back to local launch when neither is set; `local` forces local launch and ignores endpoint sources. |
-| `isolated` | `false` | Open a fresh isolated anonymous context per render/live document instead of the default ordinary page. Local launches then use `chromium.launch`, ignore `userDataDir`, and apply the explicit browser proxy; endpoints create/close an isolated context per document instead of reusing the existing default context. When false, ordinary browser pages ignore the explicit browser `proxy` setting (the settings field is disabled and shows the reason). |
-| `browserEndpoint` | `""` | Existing browser endpoint: a CDP URL (`http://host:port`, `ws://host/devtools/browser/…`) or a Playwright browser-server URL (`ws://host:port/…`). Empty uses `$DSH_BROWSER_ENDPOINT` when source resolves to endpoint, otherwise launches locally. Stored even when source is `local` so switching back reuses it. |
-| `connectMode` | `auto` | `cdp` connects with `connectOverCDP`; `endpoint` connects with `chromium.connect`; `auto` infers from the endpoint URL. |
-| `chromeExecutablePath` | `""` | Local Chrome/Chromium executable path; empty auto-detects an installed browser. The plugin never downloads one. |
-| `userDataDir` | `""` | Persistent profile directory for ordinary local launches. Empty uses the per-user plugin data directory (Linux `~/.local/share/dsh-web-run/chromium-profile`, macOS `~/Library/Application Support/dsh-web-run/chromium-profile`, Windows `%LOCALAPPDATA%\dsh-web-run\chromium-profile`). Supports `~` paths; ignored when `isolated` is true. |
-| `connectOptions` | `{}` | Extra options for Playwright `connect`/`connectOverCDP`. |
-| `connectTimeoutMs` | `5000` | Connection timeout in milliseconds. |
-| `launchOptions` | `{}` | Extra options for local launch (`chromium.launch` or `launchPersistentContext`); `launchOptions.args` is merged after derived args. |
-| `launchArgs` | `[]` | Additional Chromium launch arguments; the AutomationControlled default is always kept. |
-| `headless` | `true` | Whether a local launch is headless. |
-| `chromiumSandbox` | `false` | Enable Chromium sandbox for local launches; requires host support and weakens isolation when off. |
-| `chromeChannel` | `""` | Local launch channel, e.g. `chrome` or `chromium`. |
-| `waitUntil` | `load` | Navigation condition: `load`, `domcontentloaded`, `networkidle` or `commit`. |
-| `browserTimeoutMs` | `15000` | Navigation/action timeout in milliseconds. |
-| `maxResponseBytes` | `5000000` | HTTP body byte cap. |
-| `maxBodyChars` | `100000` | Decoded body and stored document character cap; non-content HTML blocks are stripped before an HTML cap is applied for conversion. |
-| `maxHtmlChars` | `400000` | Rendered HTML character cap processed from the browser tier, applied after non-content blocks are stripped. |
-| `minTextChars` | `300` | Visible-text threshold for the JavaScript-shell check. |
-| `userAgent` | `""` | User-Agent for both tiers; empty keeps each tier's own identity. |
-| `ignoreHttpsErrors` | `false` | Ignore TLS certificate errors in the browser tier. |
-| `proxy` | `""` | Explicit HTTP(S) proxy URL (`http://` or `https://`) for HTTP static fetches and isolated browser contexts; ignored for ordinary browser pages when `isolated` is false (the settings field is disabled with an explanation). Empty follows the DSH proxy policy. SOCKS proxies are rejected. |
-| `requestTimeoutMs` | `30000` | Overall safety deadline for one `web_run` call; also the tool-call timeout budget. |
-| `allowPrivateAddresses` | `false` | Permit loopback, private, link-local and shared/CGNAT destinations. |
-| `maxBrowserConcurrency` | `2` | Maximum concurrent browser renders; extra work waits FIFO. |
-| `browserIdleTimeoutMs` | `60000` | Idle milliseconds before closing the shared browser when no live page is open; `0` disables. |
-| `blockResourceTypes` | `["image","font","media"]` | Playwright resource types aborted in the browser tier. |
-| `maxLiveSessions` | `4` | Maximum live browser pages globally. |
-| `maxDocuments` | `8` | Maximum open documents per agent/session; LRU evicted. |
-| `documentTtlMs` | `1800000` | Idle expiry for documents and live pages; `0` disables. |
-| `actionSettleMs` | `250` | Wait after a browser interaction before snapshotting. |
-| `maxOutlineItems` | `40` | Ceiling for outline headings per result; scaled by `response_length` (short 10, medium 24). |
-| `maxControls` | `30` | Ceiling for browser controls extracted and assigned refs per snapshot; displayed controls are scaled by `response_length` (short 15, medium 20). Use `outline` with `response_length: "long"` to show more. |
-| `maxLinks` | `30` | Ceiling for HTTP links shown in outline; scaled by `response_length` (short 8, medium 18). |
-| `maxFindMatches` | `20` | Ceiling for matching lines returned by `find`; scaled by `response_length` (short 10, medium 15). |
-| `findContextChars` | `100` | Ceiling for characters per `find` snippet; scaled by `response_length` (short 75, medium 90). |
-| `maxRangeLines` | `120` | Ceiling for lines returned by `read_range`; scaled by `response_length` (short 30, medium 60). |
-| `maxRangeChars` | `8000` | Ceiling for characters returned by `read_range`; scaled by `response_length` (short 2000, medium 4500). |
-| `openPreviewLines` | `12` | Ceiling for preview lines in an `open` result; scaled by `response_length` (short 6, medium 10). |
-| `openPreviewChars` | `1200` | Ceiling for preview characters in an `open` result; scaled by `response_length` (short 600, medium 1000). |
-
-Timeout fields require integer milliseconds in their valid ranges; positive
-limits require positive integers. `launchOptions.timeout` is also checked when
-present. The tool-call timeout policy still applies to the registered tool.
-Example browser connection settings:
-
-```yaml
-- id: web-run
-  name: dsh-web-run
-  config:
-    browserEndpoint: 'ws://127.0.0.1:3000/playwright'
-    connectMode: endpoint
-    # Set isolated: true to apply the explicit proxy, plugin User-Agent/TLS
-    # overrides, or get a fresh context per document; false reuses the
-    # endpoint's ordinary context and ignores the explicit browser proxy.
-    isolated: false
-    connectOptions:
-      headers: { Authorization: 'Bearer <token>' }
-    # Or a CDP endpoint:
-    # browserEndpoint: 'http://127.0.0.1:9222'
-    # connectMode: cdp
-```
-
-Playwright browser servers use `connectMode: endpoint` (`chromium.connect`); CDP
-endpoints use `connectMode: cdp` (`connectOverCDP`). `connectMode: auto` infers
-the protocol from the endpoint URL.
-
-The bundle patch disables the official fetch tool while keeping search:
-
-```yaml
-- id: tool-web
-  name: '@deepseek-ai/dsh-tool-web'
-  config:
-    search: true
-    fetch: false
-    searchTimeoutMs: 60000
-```
-
-## Limitations
-
-- `web_run` has no `search` action by design; use the official `web_search`.
-- No screenshot/image action is implemented; results are text and bounded
-  document state.
-- An endpoint started by someone else is only as stealthy as that browser.
-  `patchright` only patches a browser it launches; use a stealth Chromium image
-  or a stealth browser behind the endpoint when that matters.
-- A browserless/Chromium image does not solve Cloudflare interactive challenges
-  by itself. A page that remains behind a challenge is reported as an error
-  instead of being returned as if it were content.
-- Ref-based browser targets are tied to the latest snapshot; after a navigation
-  or DOM-changing action, call `outline` (or use the refreshed refs returned by
-  the action) before clicking another element.
-- **Normal endpoint pages reuse the endpoint browser's default context.** They
-  share its cookies/storage and inherit its proxy, User-Agent, TLS, download and
-  service-worker settings. The explicit browser `proxy` setting is ignored in
-  that mode (the settings field is disabled with an explanation; HTTP static
-  fetches still use the configured proxy), while `userAgent`/`ignoreHttpsErrors`
-  overrides and a DSH proxy route for the target are rejected instead of being
-  silently ignored; set `isolated: true` for a fresh isolated context where the
-  proxy applies. Existing service workers in that browser are not blocked by
-  page-scoped routing, and page-level destination checks do not see
-  service-worker-originated requests. Page-scoped routing also cannot intercept a
-  popup's very first request in an external default context (owned contexts use
-  context-level routing), cannot stop a redirect hop before it is dispatched,
-  and cannot install WebSocket routing when another client already owns that
-  context's WebSocket binding. Downloads also follow the endpoint browser's own
-  behavior; page-level download cancellation is best-effort when the driver does
-  not report downloads (for example a CDP default context connected with
-  `noDefaults`, which the plugin uses to preserve that context's settings). Use
-  `isolated: true` or trusted network egress controls when strict isolation is
-  required. Shared ordinary pages also share cookies/local storage across
-  documents, agents and sessions by design.
-- **Remote browser routing is best-effort.** A browser on another machine or
-  container cannot reach the loopback bridge. In isolated mode the context gets
-  at most one unauthenticated HTTP(S) proxy and a Chromium bypass list; redirects
-  and subresources cannot be validated at the local connection layer. An
-  endpoint's existing default context keeps its own network stack. Use a trusted
-  network egress policy with remote endpoints; authenticated proxies are refused
-  for remote endpoints.
-- **Local browser sandbox is off by default.** `chromiumSandbox: false` keeps
-  container compatibility; untrusted pages should run with sandboxing enabled
-  where supported, or in an isolated remote browser. Pointing `userDataDir` at a
-  desktop browser's live profile is discouraged because a running browser holds
-  the profile lock and recent Chrome policies limit automating the main profile.
-- **Interactive browser actions can mutate site state.** `web_run` uses the
-  same tool permissions as other tools; deployments that need read-only
-  browsing should restrict the tool or require approval. Plugin-owned contexts
-  block service workers, cancel downloads and close popups, which may break some
-  sites; an endpoint's external existing default context keeps its browser's own
-  service-worker and download behavior.
-- **Rendered DOM is serialized before caps apply.** `maxHtmlChars` and
-  `maxBodyChars` truncate after `page.content()` and non-content stripping, so a
-  very large DOM can still consume memory before truncation. Downloads are
-  disabled in plugin-owned contexts and best-effort cancelled on managed pages
-  of an external endpoint default context.
-- **The destination check is done before transport and on each browser/HTTP
-  hop; it does not pin the DNS answer used by the transport against a later
-  DNS rebind.** For strict SSRF isolation combine this policy with network
-  egress controls. For a proxied route, final name resolution is delegated to
-  the trusted upstream proxy; a local DNS failure is fail-closed only for
-  direct routes. Non-local reserved ranges are allowed; with a fake-IP resolver
-  the egress rules of the local proxy/TUN decide the actual destination.
-- Document state is derived in memory, not in the session log; after a DSH
-  restart or plugin reload, old `doc_id`s are gone and the model must reopen the
-  URL.
-
-## Tests
-
-`npm run check` runs syntax checks plus the manifest/locale/icon checker.
-`npm test` runs policy, local HTTP, settings and fake-driver suites covering
-destination blocking and fail-closed DNS, response limits, redirects and
-per-hop proxy resolution, shell/challenge detection, cancellation/timeouts,
-live-session reservations and cleanup, active document TTL expiry, proxy bridge
-routing and credential isolation, TLS defaults, navigation timeout retention,
-browser lifecycle, live page interactions (including scroll, outline refresh,
-challenge detection, label-target matching, diagnostic redaction,
-displayed-URL/password-label redaction, associated control labels and
-`aria-labelledby` matching, snapshot retry/coherence across client-side
-navigation, delta action output with duplicate headings, reordered identical
-controls and bounded change lists, `response_length` budget scaling and
-small-ceiling handling, `open` line-anchored preview with pre-commit
-validation, rejected-refresh non-commit and ref invalidation, non-content HTML
-stripping with raw-text/RCDATA/template semantics, capacity-error diagnostics,
-long-line and exact character-budget continuation, document store bounds,
-HTTP-vs-browser mode rules, settings load/save, dynamic `web_fetch` hiding,
-ordinary persistent local profiles and `userDataDir`, normal endpoint default
-context reuse, isolated-context opt-in, endpoint override rejection, ordinary
-browser proxy ignore vs isolated proxy application, per-request proxy
-compatibility checks, WebSocket route-conflict handling, cancellation and
-dispose lease cleanup, listener cleanup, `noDefaults` CDP connections, probe
-isolation and temporary profiles, settings field preservation, and tool
-registration. Real Chromium coverage remains an opt-in smoke test
-(`BROWSER_TEST_ENDPOINT`).
-
-Set `BROWSER_TEST_ENDPOINT` to include the real-browser smoke test, for
-example
-`BROWSER_TEST_ENDPOINT=http://127.0.0.1:9222 npm test` or
-`BROWSER_TEST_ENDPOINT=ws://127.0.0.1:3000/chromium/playwright npm test`. The
-smoke test checks SPA escalation, live controls, clicking a real page, and
-proxying a browser script through a local fixture proxy. With no endpoint set,
-the suite reports this test as skipped.

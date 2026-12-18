@@ -1,0 +1,78 @@
+# Limitations and operational boundaries
+
+This page carries the operational limits of `web_run`. Architecture and lifecycle live in [architecture.md](../architecture.md); configuration fields live in [configuration.md](configuration.md); action bounds live in [actions-and-results.md](actions-and-results.md).
+
+- `web_run` has no `search` action by design; use the official `web_search`.
+- **The Chat preset override mirrors the shipped DSH 0.3.0-rc.3 list.** The
+  bundle patch replaces the complete `preset-chat` plugin list to allow
+  `web_search` and `web_run` and disable `web_fetch`; DSH preset overrides do
+  not merge future built-in list changes, so a later DSH release that changes
+  the Chat preset needs this copy updated, and a user profile patch keyed by
+  `preset-chat` wins over it. On DSH `0.2.2-rc.5`, which has no `chat` preset,
+  the patch item is skipped with a harmless `patch: entry "preset-chat" not
+  found` warning. DSH `0.2.x` support is transitional in `0.1.3`; the next
+  release drops it and removes that warning expectation.
+- No screenshot/image action is implemented; results are text and bounded
+  document state.
+- An endpoint started by someone else is only as stealthy as that browser.
+  `patchright` only patches a browser it launches; use a stealth Chromium image
+  or a stealth browser behind the endpoint when that matters.
+- A browserless/Chromium image does not solve Cloudflare interactive challenges
+  by itself. A page that remains behind a challenge is reported as an error
+  instead of being returned as if it were content.
+- Ref-based browser targets are tied to the latest snapshot; after a navigation
+  or DOM-changing action, call `outline` (or use the refreshed refs returned by
+  the action) before clicking another element.
+- **Normal endpoint pages reuse the endpoint browser's default context.** They
+  share its cookies/storage and inherit its proxy, User-Agent, TLS, download and
+  service-worker settings. The explicit browser `proxy` setting is ignored in
+  that mode (the settings field is disabled with an explanation; HTTP static
+  fetches still use the configured proxy), while `userAgent`/`ignoreHttpsErrors`
+  overrides and a DSH proxy route for the target are rejected instead of being
+  silently ignored; set `isolated: true` for a fresh isolated context where the
+  proxy applies. Existing service workers in that browser are not blocked by
+  page-scoped routing, and page-level destination checks do not see
+  service-worker-originated requests. Page-scoped routing also cannot intercept a
+  popup's very first request in an external default context (owned contexts use
+  context-level routing), cannot stop a redirect hop before it is dispatched,
+  and cannot install WebSocket routing when another client already owns that
+  context's WebSocket binding. Downloads also follow the endpoint browser's own
+  behavior; page-level download cancellation is best-effort when the driver does
+  not report downloads (for example a CDP default context connected with
+  `noDefaults`, which the plugin uses to preserve that context's settings). Use
+  `isolated: true` or trusted network egress controls when strict isolation is
+  required. Shared ordinary pages also share cookies/local storage across
+  documents, agents and sessions by design.
+- **Remote browser routing is best-effort.** A browser on another machine or
+  container cannot reach the loopback bridge. In isolated mode the context gets
+  at most one unauthenticated HTTP(S) proxy and a Chromium bypass list; redirects
+  and subresources cannot be validated at the local connection layer. An
+  endpoint's existing default context keeps its own network stack. Use a trusted
+  network egress policy with remote endpoints; authenticated proxies are refused
+  for remote endpoints.
+- **Local browser sandbox is off by default.** `chromiumSandbox: false` keeps
+  container compatibility; untrusted pages should run with sandboxing enabled
+  where supported, or in an isolated remote browser. Pointing `userDataDir` at a
+  desktop browser's live profile is discouraged because a running browser holds
+  the profile lock and recent Chrome policies limit automating the main profile.
+- **Interactive browser actions can mutate site state.** `web_run` uses the
+  same tool permissions as other tools; deployments that need read-only
+  browsing should restrict the tool or require approval. Plugin-owned contexts
+  block service workers, cancel downloads and close popups, which may break some
+  sites; an endpoint's external existing default context keeps its browser's own
+  service-worker and download behavior.
+- **Rendered DOM is serialized before caps apply.** `maxHtmlChars` and
+  `maxBodyChars` truncate after `page.content()` and non-content stripping, so a
+  very large DOM can still consume memory before truncation. Downloads are
+  disabled in plugin-owned contexts and best-effort cancelled on managed pages
+  of an external endpoint default context.
+- **The destination check is done before transport and on each browser/HTTP
+  hop; it does not pin the DNS answer used by the transport against a later
+  DNS rebind.** For strict SSRF isolation combine this policy with network
+  egress controls. For a proxied route, final name resolution is delegated to
+  the trusted upstream proxy; a local DNS failure is fail-closed only for
+  direct routes. Non-local reserved ranges are allowed; with a fake-IP resolver
+  the egress rules of the local proxy/TUN decide the actual destination.
+- Document state is derived in memory, not in the session log; after a DSH
+  restart or plugin reload, old `doc_id`s are gone and the model must reopen the
+  URL.

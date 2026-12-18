@@ -65,7 +65,7 @@ allowed as returned; with a fake-IP resolver the local proxy/TUN egress rules
 decide the actual destination. Destination checks resolve names before
 connecting and on each hop, but they do not pin the resolved address against
 DNS rebinding; for strict SSRF isolation combine the policy with network egress
-controls (see [docs/DETAIL.md](docs/DETAIL.md#limitations)). Local browsers route every HTTP request and CONNECT tunnel through a loopback
+controls (see [docs/modules/limitations.md](docs/modules/limitations.md#limitations-and-operational-boundaries)). Local browsers route every HTTP request and CONNECT tunnel through a loopback
 bridge that validates the destination and applies the DSH proxy policy per URL;
 proxy credentials are added only by the bridge when connecting to an upstream
 HTTP(S) proxy and are never exposed to the browser context. Explicit SOCKS
@@ -89,14 +89,30 @@ page remains.
 
 Open **Plugins → Web run** to edit the settings. Timeouts, limits, User-Agent,
 headless mode, launch options, document/action bounds and destination policy live
-under **Advanced options**. See [docs/DETAIL.md](docs/DETAIL.md) for modes,
-actions, configuration, requirements and limitations.
+under **Advanced options**. See [docs/README.md](docs/README.md) for the documentation index; modes and actions are in
+[docs/modules/actions-and-results.md](docs/modules/actions-and-results.md).
+
+## Documentation
+
+Current state, architecture, module and code constraints are in [docs/README.md](docs/README.md); flow splitting, the issue bucket and the two questions are in [docs/project.md](docs/project.md#flows-and-issue-bucket). Local profile details and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`; session scripts and drafts go in the ignored `temp/<session ID or title>/`.
 
 ## Requirements
 
-- DeepSeek Harness `0.2.2-rc.5` with the `@deepseek-ai/dsh-web`,
-  `@deepseek-ai/dsh-http-proxy`, `@deepseek-ai/dsh-tools` and
-  `@deepseek-ai/schemastery` peers, and Node.js `>=24.9.0`.
+- DeepSeek Harness `0.2.2-rc.5` through `0.3.0-rc.3` (manifest `engines.dsh`
+  `>=0.2.2-rc.5 <0.4.0-0`) with the `@deepseek-ai/dsh-web`,
+  `@deepseek-ai/dsh-http-proxy`, `@deepseek-ai/dsh-tools` peers
+  (`>=0.2.2-rc.5 <0.4.0-0`) and `@deepseek-ai/schemastery`
+  (`>=3.19.0 <4.0.0`). The plugin requires Node.js `>=24.9.0`; DSH `0.3.0-rc.3`
+  itself requires Node.js `^24.22.3 || >=26.13.1`.
+- **Transitional compatibility:** `0.1.3` is the last planned line supporting
+  DSH `0.2.2-rc.5`; the next release after it drops DSH `0.2.x`, narrows the
+  manifest and peer ranges to `>=0.3.0-rc.3 <0.4.0-0`, and removes the legacy
+  tool-registry/system-prompt compatibility path.
+- On DSH `0.3.0-rc.3`, the bundle patch also overrides the built-in `chat`
+  preset's plugin list so Chat allows `web_search` and `web_run` and disables
+  `web_fetch` there. A profile-level `preset-chat` override replaces that whole
+  plugin list, so if you customized Chat yourself, add `web_run` to its
+  `tool-registry-native` allow list (and remove `web_fetch`).
 - **A browser** for live pages and forced browser mode: an existing local
   Chrome/Chromium executable (configured by path or auto-detected in common
   system install locations), or a running CDP / Playwright browser-server
@@ -120,8 +136,9 @@ dsh-web-run
 ```
 
 Use the Plugins page or `install_bundle` for a managed install; in DSH
-`0.2.2-rc.5`, `dsh plugin add` also installs the package and adds a newly
-installed bundle to the profile's selected bundle list. Available versions:
+`0.2.2-rc.5` and `0.3.0-rc.3`, `dsh plugin add` also installs the package and
+adds a newly installed bundle to the profile's selected bundle list. Available
+versions:
 
 ```sh
 npm view dsh-web-run version
@@ -166,7 +183,7 @@ condition, timeouts, limits, launch arguments, document/action bounds,
 destination policy and the advanced JSON fields live under **Advanced
 options**. Saving writes the row config through the profile's config editor and
 restarts the plugin. The complete field table and defaults are in
-[docs/DETAIL.md](docs/DETAIL.md#configuration).
+[docs/modules/configuration.md](docs/modules/configuration.md#configuration).
 
 ## Development
 
@@ -188,4 +205,4 @@ skipped.
 
 ## License
 
-MIT. Current version: `0.1.2`.
+MIT. Current version: `0.1.3`.
