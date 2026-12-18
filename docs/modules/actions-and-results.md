@@ -28,7 +28,18 @@ contains page-derived data is preceded by the external-content warning; `find`,
 than a `doc_id` header. URL fields are length-bounded, sensitive query
 parameter values (for example `password`, `token`, `secret` and compound names
 such as `my-password`) are redacted in displayed URLs and Markdown link/image
-targets, and page content is labeled as external, untrusted data.
+targets, including targets in native `text/markdown` documents before the
+document model is built, and page content is labeled as external, untrusted
+data. Both HTTP and browser tiers cut source HTML at `maxHtmlChars` after
+stripping non-content blocks, then cap the stored Markdown at `maxBodyChars`;
+truncated results state which limit applied so missing content is not mistaken
+for an absent page section. A browser `open`/`reload` of a shell-like page
+waits up to `renderSettleMs` for asynchronous rendering before the first
+snapshot; a browser action that triggers document/fetch/xhr/script or
+main-frame navigation activity waits for it to go quiet before snapshotting,
+while actions with no new activity return immediately. A snapshot that still
+looks unrendered includes a refresh hint; short pages that already contain
+rendered content are not flagged.
 
 - **`open`** — parameters: `url`, optional `mode` (`auto` default, `http`, or
   `browser`), optional `lineno` (1-based preview anchor, default 1), and
@@ -112,4 +123,6 @@ to list or refresh them. A page snapshot is bounded by `maxHtmlChars`,
 rejected when the URL, document-generation marker or navigation sequence
 changes while the body and controls are being read. Driver URL and in-page href
 are compared separately, so Chromium text-fragment directives (`#:~:text=…`)
-that `location.href` omits do not look like a navigation race.
+that `location.href` omits do not look like a navigation race. When a shell-like
+page has not finished rendering, the snapshot is taken after the bounded wait
+and carries a hint to call `outline` to refresh it.

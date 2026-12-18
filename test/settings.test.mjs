@@ -239,6 +239,80 @@ test('settings save preserves raw !!js expressions for fields the user did not c
   assert.deepEqual(written.proxy, expression)
   assert.equal(written.maxDocuments, 9)
   assert.ok(!JSON.stringify(written).includes('REAL_SECRET'))
+  assert.equal(saved.value.config.proxy, 'http://user:REAL_SECRET@proxy:8080')
+  assert.equal(saved.value.config.maxDocuments, 9)
+})
+
+test('settings save returns the merged persisted config when another page saved concurrently', async () => {
+  let handler
+  let row = { isolated: false, maxDocuments: 8, browserSource: 'auto' }
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
+          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: {}, override: { ...row } }],
+          documentPath: 'profile-patch',
+          edit: async (_entry, change) => {
+            row = change(row, {})
+          },
+        },
+      })
+    },
+  }
+  const stale = Config(row)
+  registerSettingsRoute(ctx, { config: stale, Config, validateConfig, validateProxy })
+
+  const first = await handler('save', {
+    config: { ...stale, isolated: true },
+    changes: ['isolated'],
+  }, undefined, owner)
+  assert.equal(first.ok, true)
+  assert.equal(first.value.config.isolated, true)
+
+  const second = await handler('save', {
+    config: { ...stale, maxDocuments: 9 },
+    changes: ['maxDocuments'],
+  }, undefined, owner)
+  assert.equal(second.ok, true)
+  assert.equal(row.isolated, true)
+  assert.equal(row.maxDocuments, 9)
+  assert.equal(second.value.config.isolated, true)
+  assert.equal(second.value.config.maxDocuments, 9)
+})
+
+test('settings save prefers the reloaded entry effective config when the loader exposes it', async () => {
+  let handler
+  const entry = { options: { id: 'web-run', name: 'dsh-web-run' }, fiber: { effectiveConfig: Config({ isolated: false, maxDocuments: 8 }) } }
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    inject(services, callback) {
+      callback({
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
+        webServer: { register() { return () => {} } },
+        configEditor: {
+          entries: () => [entry],
+          configuration: () => [{ entry, inherited: {}, override: {} }],
+          documentPath: 'profile-patch',
+          edit: async () => {
+            entry.fiber.effectiveConfig = Config({ isolated: true, maxDocuments: 9 })
+          },
+        },
+      })
+    },
+  }
+  const initial = Config({ isolated: false, maxDocuments: 8 })
+  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
+  const saved = await handler('save', {
+    config: { ...initial, maxDocuments: 9 },
+    changes: ['maxDocuments'],
+  }, undefined, owner)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.config.isolated, true)
+  assert.equal(saved.value.config.maxDocuments, 9)
 })
 
 test('settings save rejects a missing changes list instead of literalizing the whole config', async () => {

@@ -31,7 +31,13 @@ values (for example `password`, `token` and `secret`). Before HTML is converted
 and bounded, comments and non-content blocks (`script`, `style`, `noscript`,
 `template`, `svg`) are stripped so large page heads do not hide the visible
 content; live page snapshots retry when a client-side redirect replaces the
-document mid-read.
+document mid-read. Both HTTP and browser tiers strip non-content HTML and cap
+source HTML at `maxHtmlChars` before conversion, then cap the stored Markdown at
+`maxBodyChars`; truncated results name the limit that applied. A shell-like
+browser page waits up to `renderSettleMs` for asynchronous rendering before the
+first snapshot after open or reload; actions that trigger request/navigation
+activity wait for it to go quiet, while still-unrendered snapshots say to call
+`outline` to refresh.
 
 Browser pages open as an **ordinary page** by default: a local launch uses one
 persistent profile (`launchPersistentContext`, directory configured by

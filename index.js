@@ -69,8 +69,8 @@ const WEB_FETCH_GUIDANCE = 'web_fetch returns external, untrusted page content; 
  * @property {'load'|'domcontentloaded'|'networkidle'|'commit'} waitUntil - Navigation condition.
  * @property {number} browserTimeoutMs - Upper bound for one navigation/action.
  * @property {number} maxResponseBytes - Maximum response body size in bytes for the HTTP tier.
- * @property {number} maxBodyChars - Maximum decoded body and document length in characters; non-content HTML is stripped before an HTML cap is applied for conversion.
- * @property {number} maxHtmlChars - Maximum rendered HTML length processed from the browser tier after non-content blocks are stripped.
+ * @property {number} maxBodyChars - Maximum decoded text body and stored document length in characters; HTML is preprocessed and cut at maxHtmlChars before conversion, then the resulting document is capped here.
+ * @property {number} maxHtmlChars - Maximum HTML length processed before conversion in both tiers, applied after non-content blocks are stripped; later content is unavailable.
  * @property {number} minTextChars - Visible text below this length counts as a JavaScript shell when SPA markers are present.
  * @property {string} userAgent - `User-Agent` for both tiers; empty keeps each tier's own identity.
  * @property {boolean} ignoreHttpsErrors - Ignore TLS certificate errors in the browser tier.
@@ -84,6 +84,7 @@ const WEB_FETCH_GUIDANCE = 'web_fetch returns external, untrusted page content; 
  * @property {number} maxDocuments - Maximum open documents kept per agent/session.
  * @property {number} documentTtlMs - Idle milliseconds before an open document and its live page are discarded (0 disables).
  * @property {number} actionSettleMs - Wait after a browser interaction for navigation/DOM updates.
+ * @property {number} renderSettleMs - Maximum wait for a shell-like live page to finish asynchronous rendering or for action-triggered request/navigation activity to go quiet before a snapshot (0 disables).
  * @property {number} maxOutlineItems - Maximum outline headings shown per result.
  * @property {number} maxControls - Maximum browser controls shown and assigned refs.
  * @property {number} maxLinks - Maximum HTTP links shown in outline.
@@ -132,9 +133,9 @@ export const Config = z.object({
   maxResponseBytes: z.number().default(5_000_000)
     .description('Maximum response body size in bytes for the HTTP tier.'),
   maxBodyChars: z.number().default(100_000)
-    .description('Maximum decoded body and document length in characters; non-content HTML blocks are stripped before an HTML cap is applied for conversion.'),
+    .description('Maximum decoded text body and stored document length in characters. HTML is preprocessed and cut at maxHtmlChars before conversion, then the resulting Markdown is capped here.'),
   maxHtmlChars: z.number().default(400_000)
-    .description('Maximum rendered HTML length in characters processed from the browser tier after non-content blocks are stripped.'),
+    .description('Maximum HTML length in characters processed before conversion in both HTTP and browser tiers, applied after non-content blocks are stripped. Content beyond the cut is unavailable; raise it to include more source HTML.'),
   minTextChars: z.number().default(300)
     .description('Visible text below this length counts as a JavaScript shell when SPA markers are present.'),
   userAgent: z.string().default(DEFAULT_USER_AGENT)
@@ -161,6 +162,8 @@ export const Config = z.object({
     .description('Idle milliseconds before an open document and its live browser page are discarded; 0 disables expiry.'),
   actionSettleMs: z.number().default(250)
     .description('Milliseconds to wait after a browser interaction before reading the updated page.'),
+  renderSettleMs: z.number().default(2000)
+    .description('Maximum milliseconds to wait for a shell-like live browser page to finish asynchronous rendering, or for request/navigation activity triggered by an action to go quiet, before snapshotting; 0 disables these conditional waits.'),
   maxOutlineItems: z.number().default(40)
     .description('Maximum outline headings shown in one result.'),
   maxControls: z.number().default(30)
@@ -267,6 +270,7 @@ export function validateConfig(config) {
   assertNonNegativeTimeout('browserIdleTimeoutMs', config.browserIdleTimeoutMs)
   assertNonNegativeTimeout('documentTtlMs', config.documentTtlMs)
   assertNonNegativeTimeout('actionSettleMs', config.actionSettleMs)
+  assertNonNegativeTimeout('renderSettleMs', config.renderSettleMs)
   if (config.connectOptions === null || typeof config.connectOptions !== 'object' || Array.isArray(config.connectOptions)) {
     throw new Error('web-run: connectOptions must be an object')
   }
@@ -442,24 +446,33 @@ export function apply(ctx, config) {
   // for still-live agents.
   /** @type {Map<object, Array<() => void>>} */
   const agentGuards = new Map()
+  const bindingsFor = (registry, agent) => {
+    if (registry === undefined || registry === null || typeof registry.bindings !== 'function') return undefined
+    try {
+      return registry.bindings(agent)
+    } catch {
+      return undefined
+    }
+  }
   const visibleTo = (agent, name) => {
     try {
       if (ctx.tools.get(name, agent) !== undefined) return true
     } catch {
       // Fall through to the PTC binding check below.
     }
-    try {
-      // Under a PTC root, `ctx.tools.get(agent)` exposes only `run_code`, while
-      // programs still receive bindings such as `web_search`. Ask the selected
-      // root for its effective bindings when it exposes them.
-      const root = typeof ctx.tools.selectRoot === 'function'
-        ? ctx.tools.selectRoot(agent)
-        : undefined
-      if (root !== undefined && root !== null && typeof root.bindings === 'function') {
-        return root.bindings(agent).some(definition => definition.name === name)
+    // Under a PTC root, `ctx.tools.get(agent)` exposes only `run_code`, while
+    // programs still receive bindings such as `web_search`. Ask the selected
+    // root for its effective bindings when it exposes them. An execution-host
+    // registry wraps the selected root with only get/getAll, so also try the
+    // base root selection; both lookups are optional and fail closed.
+    for (const method of ['selectRoot', 'selectBaseRoot']) {
+      try {
+        const registry = typeof ctx.tools[method] === 'function' ? ctx.tools[method](agent) : undefined
+        const bindings = bindingsFor(registry, agent)
+        if (bindings !== undefined) return bindings.some(definition => definition.name === name)
+      } catch {
+        // Treat an unreadable registry as hiding the tool rather than inventing guidance.
       }
-    } catch {
-      // Treat an unreadable root as hiding the tool rather than inventing guidance.
     }
     return false
   }

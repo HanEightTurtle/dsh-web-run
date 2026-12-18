@@ -4,7 +4,10 @@ This page lists requirements, settings-page behavior and the complete config fie
 
 Open **Plugins → Web run** to configure the browser backend and limits. The
 page reads the running row config and saves a validated candidate through the
-profile's configEditor; the plugin restarts after a save. The basic form shows
+profile's configEditor; the plugin restarts after a save. Only fields changed
+by the saving page are merged into the current row, the response carries the
+resulting effective config including concurrent changes from other pages, and
+untouched fields keep their stored raw `!!js` expressions. The basic form shows
 browser source (`auto`, `local`, or `endpoint`), an **Auto browser target**
 selector (`local` or `endpoint`) when the source is `auto`, the **Use isolated
 anonymous context** toggle, the matching local executable path plus profile
@@ -69,8 +72,8 @@ default.
 | `waitUntil` | `load` | Navigation condition: `load`, `domcontentloaded`, `networkidle` or `commit`. |
 | `browserTimeoutMs` | `15000` | Navigation/action timeout in milliseconds. |
 | `maxResponseBytes` | `5000000` | HTTP body byte cap. |
-| `maxBodyChars` | `100000` | Decoded body and stored document character cap; non-content HTML blocks are stripped before an HTML cap is applied for conversion. |
-| `maxHtmlChars` | `400000` | Rendered HTML character cap processed from the browser tier, applied after non-content blocks are stripped. |
+| `maxBodyChars` | `100000` | Decoded text body and stored document character cap. HTML is preprocessed and cut at `maxHtmlChars` before conversion, then the resulting Markdown is capped here. |
+| `maxHtmlChars` | `400000` | HTML character cap processed before conversion in both HTTP and browser tiers, applied after non-content blocks are stripped. Content beyond the cut is unavailable; raise it to include more source HTML. |
 | `minTextChars` | `300` | Visible-text threshold for the JavaScript-shell check. |
 | `userAgent` | `""` | User-Agent for both tiers; empty keeps each tier's own identity. |
 | `ignoreHttpsErrors` | `false` | Ignore TLS certificate errors in the browser tier. |
@@ -84,6 +87,7 @@ default.
 | `maxDocuments` | `8` | Maximum open documents per agent/session; LRU evicted. |
 | `documentTtlMs` | `1800000` | Idle expiry for documents and live pages; `0` disables. |
 | `actionSettleMs` | `250` | Wait after a browser interaction before snapshotting. |
+| `renderSettleMs` | `2000` | Maximum conditional wait for a shell-like live page to finish asynchronous rendering, or for request/navigation activity triggered by a browser action to go quiet, before snapshotting; `0` disables these waits, and each wait never exceeds `browserTimeoutMs` or the request deadline. |
 | `maxOutlineItems` | `40` | Ceiling for outline headings per result; scaled by `response_length` (short 10, medium 24). |
 | `maxControls` | `30` | Ceiling for browser controls extracted and assigned refs per snapshot; displayed controls are scaled by `response_length` (short 15, medium 20). Use `outline` with `response_length: "long"` to show more. |
 | `maxLinks` | `30` | Ceiling for HTTP links shown in outline; scaled by `response_length` (short 8, medium 18). |

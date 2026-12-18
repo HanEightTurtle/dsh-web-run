@@ -67,11 +67,24 @@ This page carries the operational limits of `web_run`. Architecture and lifecycl
   block service workers, cancel downloads and close popups, which may break some
   sites; an endpoint's external existing default context keeps its browser's own
   service-worker and download behavior.
-- **Rendered DOM is serialized before caps apply.** `maxHtmlChars` and
-  `maxBodyChars` truncate after `page.content()` and non-content stripping, so a
-  very large DOM can still consume memory before truncation. Downloads are
-  disabled in plugin-owned contexts and best-effort cancelled on managed pages
-  of an external endpoint default context.
+- **HTML is serialized and preprocessed before caps apply.** Both tiers strip
+  non-content HTML and cut source HTML at `maxHtmlChars` before conversion;
+  `maxBodyChars` then caps the stored document (and text bodies). Rendered DOM
+  is serialized by `page.content()` first, so a very large DOM can still consume
+  memory before truncation. Truncated documents identify which limit cut the
+  content; later content is unavailable until the limit is raised or the page
+  is reopened. Downloads are disabled in plugin-owned contexts and best-effort
+  cancelled on managed pages of an external endpoint default context.
+- **Asynchronous rendering and route changes are bounded.** A shell-like live
+  page gets a conditional wait of up to `renderSettleMs` (never beyond
+  `browserTimeoutMs`) before snapshots. A browser action that triggers
+  document/fetch/xhr/script activity or a main-frame navigation also waits for
+  that activity to go quiet, without adding a fixed delay to actions that do
+  nothing. Pages with short but already rendered content (for example a small
+  interactive SPA page below `minTextChars`) are not treated as unrendered
+  shells. If a snapshot still looks like an unrendered JavaScript shell, the
+  result says so and recommends `outline` to refresh; content that arrives
+  after the wait still needs that refresh.
 - **The destination check is done before transport and on each browser/HTTP
   hop; it does not pin the DNS answer used by the transport against a later
   DNS rebind.** For strict SSRF isolation combine this policy with network
@@ -81,4 +94,5 @@ This page carries the operational limits of `web_run`. Architecture and lifecycl
   the egress rules of the local proxy/TUN decide the actual destination.
 - Document state is derived in memory, not in the session log; after a DSH
   restart or plugin reload, old `doc_id`s are gone and the model must reopen the
-  URL.
+  URL. IDs carry a per-runtime prefix, so a stale `doc_id` fails as unknown
+  instead of aliasing a document created after the reload.

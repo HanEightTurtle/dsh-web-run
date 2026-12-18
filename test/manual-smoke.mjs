@@ -78,13 +78,13 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   assert.match(sync, /Sync JS/)
   const todo = await runtime.execute(undefined, { action: 'open', url: origin + '/todomvc', mode: 'auto' })
   assert.match(todo, /Todo/)
-  const docId = /doc_id=(d\d+)/.exec(todo)[1]
+  const docId = /doc_id=(d[0-9a-z]+-\d+)/.exec(todo)[1]
   const outline = await runtime.execute(undefined, { action: 'outline', doc_id: docId })
   assert.match(outline, /Controls:/)
 
   const interactive = await runtime.execute(undefined, { action: 'open', url: origin + '/interactive', mode: 'browser' })
   assert.match(interactive, /\(browser, live page, HTTP 200\)/)
-  const interactiveId = /doc_id=(d\d+)/.exec(interactive)[1]
+  const interactiveId = /doc_id=(d[0-9a-z]+-\d+)/.exec(interactive)[1]
   const clicked = await runtime.execute(undefined, { action: 'click', doc_id: interactiveId, ref: 1 })
   assert.match(clicked, /Counted/)
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: interactiveId, direction: 'down', amount: 10 })

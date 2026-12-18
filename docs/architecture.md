@@ -8,7 +8,7 @@
 web_search → take source URLs → web_run open → outline / find / read_range (or browser actions)
 ```
 
-`web_run` never implements search itself, so there is no second search stack. The bundle patch disables the host `tool-web` fetch tool (`fetch: false`, `search: true`), overrides DSH 0.3's `preset-chat` allow list to offer `web_search` and `web_run` with `fetch: false`, and the plugin also hides an inherited `web_fetch` tool per agent so the other shipped Web app presets lose it too; unloading the plugin restores it. The `web_search` tool itself is never touched. The per-agent deny is installed unconditionally (unknown deny names are accepted, covering presets and PTC roots and surviving preset switches without a `tools/change` listener). DSH 0.3.0-rc.3 `dsh-tool-web` decides its prompt sections from its own Agent tool registry instead of resolved tool visibility, so the same agent scope shadows the `tool:web_fetch` section (empty while hidden) and the `tool:web_search` section (search-only while `web_fetch` is hidden, official follow-up text if both are visible); unloading restores the official sections. The tool carries `host: 'independent'` and states its rules in its description and parameter descriptions instead of a `ToolDefinition.guidance` section.
+`web_run` never implements search itself, so there is no second search stack. The bundle patch disables the host `tool-web` fetch tool (`fetch: false`, `search: true`), overrides DSH 0.3's `preset-chat` allow list to offer `web_search` and `web_run` with `fetch: false`, and the plugin also hides an inherited `web_fetch` tool per agent so the other shipped Web app presets lose it too; unloading the plugin restores it. The `web_search` tool itself is never touched. The per-agent deny is installed unconditionally (unknown deny names are accepted, covering presets and PTC roots and surviving preset switches without a `tools/change` listener). DSH 0.3.0-rc.3 `dsh-tool-web` decides its prompt sections from its own Agent tool registry instead of resolved tool visibility, so the same agent scope shadows the `tool:web_fetch` section (empty while hidden) and the `tool:web_search` section (search-only while `web_fetch` is hidden, official follow-up text if both are visible); visibility falls back to PTC root bindings, including through an execution-host wrapper, and unloading restores the official sections. The tool carries `host: 'independent'` and states its rules in its description and parameter descriptions instead of a `ToolDefinition.guidance` section.
 
 The model-facing modes, actions, parameters and result bounds are documented in [modules/actions-and-results.md](modules/actions-and-results.md).
 
@@ -117,7 +117,11 @@ to list or refresh them. A page snapshot is bounded by `maxHtmlChars`,
 rejected when the URL, document-generation marker or navigation sequence
 changes while the body and controls are being read. Driver URL and in-page href
 are compared separately, so Chromium text-fragment directives (`#:~:text=…`)
-that `location.href` omits do not look like a navigation race.
+that `location.href` omits do not look like a navigation race. Shell-like live
+pages get a bounded conditional wait (`renderSettleMs`, capped by
+`browserTimeoutMs`) for asynchronous rendering before snapshots, and action-
+triggered request/navigation activity must go quiet first; a snapshot that
+still looks unrendered says to call `outline` to refresh it.
 
 ## Document and browser lifecycle
 
@@ -242,8 +246,9 @@ The browser tier drives a real Chromium in-process through `patchright` only
 and refreshes live pages with retries when a client-side redirect or reload
 replaces the document mid-read, so post-load regional redirects and SPA
 navigation settle to the new page instead of failing with an execution-context
-error. Rendered HTML is preprocessed like HTTP HTML before `maxHtmlChars` is
-applied. The browser tier gets its browser in one of two ways:
+error. Rendered HTML is preprocessed like HTTP HTML and both tiers apply the
+same pre-conversion `maxHtmlChars` cap before `maxBodyChars` bounds the stored
+document. The browser tier gets its browser in one of two ways:
 
 1. **An existing endpoint.** Used when `browserSource` is `endpoint`, or `auto`
    with `autoTarget: endpoint`. `browserEndpoint` or `$DSH_BROWSER_ENDPOINT` is
