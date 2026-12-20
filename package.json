@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-run",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "Token-efficient web_run tool for DeepSeek Harness: static HTTP document operations (outline/find/read_range) and live patchright browser sessions with full interaction",
   "icon": "./assets/icon-180.png",
