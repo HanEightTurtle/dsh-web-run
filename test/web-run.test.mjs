@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
+import domino from '@mixmark-io/domino'
 import { Config, apply, WebRunRuntime } from '../index.js'
 import { validateFetchDestination } from '../lib/policy.js'
+import { formatScrollPosition, readScrollPositionInPage, scrollPageInPage, selectOptionInPage } from '../lib/web-run.js'
 
 const ctx = { logger: { debug() {}, warn() {}, info() {} } }
 const localConfig = (overrides = {}) => Config({ allowPrivateAddresses: true, actionSettleMs: 0, ...overrides })
@@ -24,6 +26,9 @@ async function htmlFixture(t) {
         <a href="/more">More info</a></main></body></html>`)
     } else if (pathname === '/shell') {
       response.end('<div id="root">loading</div><script src="/app.js"></script>')
+    } else if (pathname === '/classicshell') {
+      response.end('<html><head><title>Index</title></head><body><div>Loading</div>'
+        + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>')
     } else if (pathname === '/more') {
       response.end('<html><body><h1>More</h1><p>extra page</p></body></html>')
     } else if (pathname === '/long') {
@@ -63,6 +68,14 @@ async function htmlFixture(t) {
         '',
         '[r]: /ref?secret=REF_MARKER "title"',
       ].join('\n'))
+    } else if (pathname === '/escaped') {
+      response.end('<html><head><title>Escaped text</title></head><body>'
+        + '<h1>Escaped</h1><p>Check web_run and a_b and [x] visible text.</p></body></html>')
+    } else if (pathname === '/codeblock') {
+      response.end('<html><head><title>Code block</title></head><body><h1>Code</h1>'
+        + '<pre><code><span class="line"><span class="token keyword">function</span> <span class="token function">Board</span>() {</span>'
+        + '<span class="line">  return 1;</span><span class="line"></span><span class="line">}</span></code></pre>'
+        + '<pre><code>alpha<br>beta</code></pre></body></html>')
     } else {
       response.writeHead(404).end('<h1>missing</h1>')
     }
@@ -116,7 +129,7 @@ test('HTTP documents expose open/outline/find/read_range and reject interaction'
   assert.match(limited, /Reached the end of the document/)
   assert.doesNotMatch(limited, /Range truncated/)
 
-  for (const action of ['click', 'type', 'press', 'scroll', 'back', 'forward', 'reload']) {
+  for (const action of ['click', 'type', 'select', 'press', 'scroll', 'back', 'forward', 'reload']) {
     await assert.rejects(
       runtime.execute(undefined, { action, doc_id: id, ref: 1, text: 'x', key: 'Enter' }),
       /requires a live browser page.*mode: "browser"/s,
@@ -127,6 +140,40 @@ test('HTTP documents expose open/outline/find/read_range and reject interaction'
   const closed = await runtime.execute(undefined, { action: 'close', doc_id: id })
   assert.match(closed, new RegExp(`Closed doc_id=${id}`))
   await assert.rejects(runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'x' }), /unknown doc_id/)
+})
+
+test('find matches unescaped Markdown text and stored escaped text', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig(), {})
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/escaped', mode: 'http' })
+  const id = docIdFrom(opened)
+
+  const visible = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'web_run' })
+  assert.match(visible, /Found 1 match in 1 line/)
+  assert.match(visible, /L\d+: .*web\\_run/)
+
+  const literal = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'web\\_run' })
+  assert.match(literal, /Found 1 match in 1 line/)
+
+  const underscore = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'a_b' })
+  assert.match(underscore, /Found 1 match in 1 line/)
+
+  const brackets = await runtime.execute(undefined, { action: 'find', doc_id: id, pattern: '[x]' })
+  assert.match(brackets, /Found 1 match in 1 line/)
+})
+
+test('preformatted code blocks preserve line breaks through wrappers and br', async t => {
+  const origin = await htmlFixture(t)
+  const runtime = new WebRunRuntime(ctx, localConfig(), {})
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/codeblock', mode: 'http' })
+  const id = docIdFrom(opened)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id: id, start: 1, end: 20 })
+  assert.match(range, /3: ```/)
+  assert.match(range, /4: function Board\(\) \{\n5:   return 1;\n6: \n7: \}/)
+  assert.match(range, /alpha/)
+  assert.match(range, /11: alpha\n12: beta/)
 })
 
 test('HTTP mode reports a likely shell but never escalates by itself', async t => {
@@ -160,6 +207,190 @@ test('auto mode keeps ordinary pages on HTTP and escalates likely shells to a li
   assert.equal(fake.record.opens, 1)
 })
 
+test('auto mode waits for a slow classic-script shell to render before reporting unresolved', async t => {
+  const origin = await htmlFixture(t)
+  const shellHtml = '<html><head><title>Index</title></head><body><div>Loading</div>'
+    + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>'
+  const renderedHtml = '<html><head><title>Index</title></head><body><h1>Available pages</h1><ul>'
+    + Array.from({ length: 12 }, (_, index) => `<li><a href="/page-${index}.html">Page ${index}</a></li>`).join('')
+    + '</ul></body></html>'
+  let polls = 0
+  const page = {
+    url: () => origin + '/classicshell',
+    content: async () => polls >= 3 ? renderedHtml : shellHtml,
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-slow', href: origin + '/classicshell', readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') {
+        return {
+          title: 'Index',
+          docToken: 'tok-slow',
+          href: origin + '/classicshell',
+          readyState: 'complete',
+          controls: polls >= 3 ? Array.from({ length: 12 }, (_, index) => ({ ref: index + 1, tag: 'a', label: `Page ${index}`, href: `${origin}/page-${index}.html` })) : [],
+        }
+      }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => { polls += 1 },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: shellHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 1000 }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/classicshell', mode: 'auto' })
+  assert.match(opened, /Detected a likely JavaScript shell/)
+  assert.match(opened, /\(browser, live page, HTTP 200\)/)
+  assert.match(opened, /Available pages/)
+  assert.ok(polls >= 3, `expected shell polling until render, got ${polls}`)
+})
+
+test('auto mode still reports an unresolved classic-script shell after the bounded wait', async t => {
+  const origin = await htmlFixture(t)
+  const shellHtml = '<html><head><title>Index</title></head><body><div>Loading</div>'
+    + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>'
+  let polls = 0
+  const page = {
+    url: () => origin + '/classicshell',
+    content: async () => shellHtml,
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-stuck', href: origin + '/classicshell', readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') return { title: 'Index', docToken: 'tok-stuck', href: origin + '/classicshell', readyState: 'complete', controls: [] }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => { polls += 1 },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: shellHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 250 }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/classicshell', mode: 'auto' }),
+    /unresolved JavaScript shell \(HTTP 200\); browser render did not add visible content/,
+  )
+  assert.ok(polls > 0, 'expected the bounded shell wait to poll before failing')
+})
+
+test('auto shell wait extends past renderSettleMs while fetch activity is pending', async t => {
+  const origin = await htmlFixture(t)
+  const shellHtml = '<html><head><title>Index</title></head><body><div>Loading</div>'
+    + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>'
+  const renderedHtml = '<html><head><title>Index</title></head><body><h1>Loaded list</h1><ul>'
+    + Array.from({ length: 12 }, (_, index) => `<li><a href="/page-${index}.html">Page ${index}</a></li>`).join('')
+    + '</ul></body></html>'
+  let polls = 0
+  const activity = { seq: 1, lastActivity: Date.now(), pending: new Map([['fetch https://api.example.invalid/tree', 1]]) }
+  const page = {
+    url: () => origin + '/classicshell',
+    content: async () => polls >= 5 ? renderedHtml : shellHtml,
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-fetch', href: origin + '/classicshell', readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') return { title: 'Index', docToken: 'tok-fetch', href: origin + '/classicshell', readyState: 'complete', controls: [] }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => {
+      polls += 1
+      if (polls >= 5) {
+        activity.pending.clear()
+        activity.lastActivity = Date.now()
+      }
+    },
+  }
+  const session = { page, activity, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: shellHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({
+    allowPrivateAddresses: true,
+    actionSettleMs: 0,
+    renderSettleMs: 100,
+    browserTimeoutMs: 5000,
+  }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/classicshell', mode: 'auto' })
+  assert.match(opened, /Detected a likely JavaScript shell/)
+  assert.match(opened, /Loaded list/)
+  assert.ok(polls >= 5, `expected pending fetch activity to extend the wait, got ${polls}`)
+})
+
+test('auto shell wait still fails within browserTimeoutMs when network activity never resolves', async t => {
+  const origin = await htmlFixture(t)
+  const shellHtml = '<html><head><title>Index</title></head><body><div>Loading</div>'
+    + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>'
+  let polls = 0
+  const activity = { seq: 1, lastActivity: Date.now(), pending: new Map([['fetch https://api.example.invalid/tree', 1]]) }
+  const page = {
+    url: () => origin + '/classicshell',
+    content: async () => shellHtml,
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-stuck', href: origin + '/classicshell', readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') return { title: 'Index', docToken: 'tok-stuck', href: origin + '/classicshell', readyState: 'complete', controls: [] }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => { polls += 1 },
+  }
+  const session = { page, activity, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: shellHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({
+    allowPrivateAddresses: true,
+    actionSettleMs: 0,
+    renderSettleMs: 100,
+    browserTimeoutMs: 400,
+  }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/classicshell', mode: 'auto' }),
+    /unresolved JavaScript shell \(HTTP 200\); browser render did not add visible content/,
+  )
+  assert.ok(polls >= 1 && polls <= 6, `expected a bounded wait, got ${polls} polls`)
+})
+
+test('late content in the first snapshot is not accompanied by an unrendered-shell warning', async t => {
+  const origin = await htmlFixture(t)
+  const shellHtml = '<html><head><title>Index</title></head><body><div>Loading</div>'
+    + '<script src="/js/a.js"></script><script src="/js/b.js"></script></body></html>'
+  const renderedHtml = '<html><head><title>Index</title></head><body><h1>Loaded late</h1>'
+    + '<p>' + 'rendered content '.repeat(20) + '</p></body></html>'
+  let contentCalls = 0
+  const page = {
+    url: () => origin + '/classicshell',
+    content: async () => {
+      contentCalls += 1
+      return contentCalls <= 2 ? shellHtml : renderedHtml
+    },
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-late', href: origin + '/classicshell', readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') return { title: 'Index', docToken: 'tok-late', href: origin + '/classicshell', readyState: 'complete', controls: [] }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => {},
+  }
+  const session = { page, activity: { seq: 1, lastActivity: Date.now(), pending: new Map() }, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: shellHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 100 }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: origin + '/classicshell', mode: 'auto' })
+  assert.match(opened, /Loaded late/)
+  assert.doesNotMatch(opened, /still looks like an unrendered JavaScript shell/)
+})
+
 test('HTTP HTML caps strip a large script head instead of hiding the body', async t => {
   const origin = await htmlFixture(t)
   const runtime = new WebRunRuntime(ctx, localConfig({ maxBodyChars: 300 }), {})
@@ -188,6 +419,9 @@ test('HTTP conversion caps source HTML at maxHtmlChars before applying maxBodyCh
   const byHtml = await htmlCapped.execute(undefined, { action: 'open', url: origin + '/verylong', mode: 'http' })
   assert.match(byHtml, /\(truncated\)/)
   assert.match(byHtml, /Truncation: .*maxHtmlChars/)
+  assert.match(byHtml, /plugin configuration/)
+  assert.match(byHtml, /Live browser snapshots use the same maxHtmlChars cap/)
+  assert.doesNotMatch(byHtml, /reopen with mode: "browser"/)
 
   const bodyCapped = new WebRunRuntime(ctx, localConfig({ maxHtmlChars: 400000, maxBodyChars: 50 }), {})
   t.after(() => bodyCapped.dispose())
@@ -379,6 +613,10 @@ test('open lineno anchors the preview and validates bounds', async t => {
 
   const empty = await runtime.execute(undefined, { action: 'open', url: origin + '/empty', mode: 'http' })
   assert.match(empty, /\(empty document\)/)
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'open', url: origin + '/empty', mode: 'http', lineno: 1 }),
+    /HTTP document extracted no readable text \(0 lines\); the page may require JavaScript rendering or be empty/,
+  )
 
   const capacity = new WebRunRuntime(ctx, localConfig({ maxDocuments: 1 }), {})
   t.after(() => capacity.dispose())
@@ -472,6 +710,7 @@ test('model-filled placeholder arguments do not break actions', async t => {
     amount: 0,
   })
   assert.match(scrolled, /Action scroll completed/)
+  assert.match(scrolled, /Scroll position: x=0, y=600 \(page 1280x3000, viewport 1280x720\)/)
   assert.deepEqual(fake.record.scrolls.at(-1), [{ direction: 'down', amount: 600 }])
 })
 
@@ -530,8 +769,9 @@ test('browser action output reports control and heading changes', async t => {
   const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
   assert.match(clicked, /Heading changes:/)
   assert.match(clicked, /Clicked title/)
+  assert.match(clicked, /Content changed: \d+ lines, \d+ chars \(was \d+ lines, \d+ chars\)/)
   assert.match(clicked, /Controls: unchanged/)
-  assert.match(clicked, /Previous control refs remain valid/)
+  assert.match(clicked, /Existing control refs remain valid; call outline to list all current controls/)
   assert.doesNotMatch(clicked, /Use only refs shown/)
   assert.doesNotMatch(clicked, /Controls:\n\[1\] button "Go"/)
 
@@ -584,7 +824,55 @@ test('browser action deltas detect reordered identical controls and duplicate he
   assert.doesNotMatch(clicked, /Controls: unchanged/)
   assert.match(clicked, /~ \[2->1\] button "Choose"/)
   assert.match(clicked, /~ \[1->2\] button "Choose"/)
-  assert.match(clicked, /use only refs shown in this latest result/i)
+  assert.match(clicked, /Existing control refs remain valid unless removed; call outline to list all current controls/)
+})
+
+test('browser action deltas pair rebuilt controls and report same-size body changes', async t => {
+  let state = '<html><head><title>Dup</title></head><body><h1>Alpha</h1><a href="/page?p=1">First</a><button>Go</button></body></html>'
+  let generation = 0
+  const controls = () => {
+    const suffix = generation === 0 ? 'a' : 'b'
+    const anchor = generation === 0
+      ? { ref: 1, uid: `g${suffix}1`, tag: 'a', label: 'First', href: 'http://127.0.0.1/page?p=1' }
+      : { ref: 1, uid: `g${suffix}1`, tag: 'a', type: 'button', label: 'First', href: 'http://127.0.0.1/page?p=1' }
+    return [anchor, { ref: 2, uid: `g${suffix}2`, tag: 'button', label: 'Go' }]
+  }
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/app',
+      content: async () => state,
+      evaluate: async (fn) => {
+        if (fn?.name === 'extractControlsInPage') return { title: 'Dup', controls: controls(), readyState: 'complete' }
+        return undefined
+      },
+      locator: () => ({
+        first() { return this },
+        async count() { return 1 },
+        async click() {
+          generation = 1
+          state = '<html><head><title>Dup</title></head><body><h1>Bravo</h1><a href="/page?p=1">First</a><button>Go</button></body></html>'
+        },
+        async fill() {},
+        async press() {},
+      }),
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: state, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
+  const id = docIdFrom(opened)
+  const clicked = await runtime.execute(undefined, { action: 'click', doc_id: id, ref: 2 })
+  assert.match(clicked, /Content changed: \d+ lines, \d+ chars \(was \d+ lines, \d+ chars\)/)
+  assert.match(clicked, /Controls: unchanged/)
+  assert.doesNotMatch(clicked, /^[+-] \[/m)
 })
 
 test('browser action deltas bound large change lists and point to outline', async t => {
@@ -846,7 +1134,12 @@ test('browser mode opens a live page with controls and supports interaction', as
 
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: id, direction: 'down', amount: 300 })
   assert.match(scrolled, /Action scroll completed/)
+  assert.match(scrolled, /Scroll position: x=0, y=300 \(page 1280x3000, viewport 1280x720\)/)
   assert.deepEqual(fake.record.scrolls.at(-1), [{ direction: 'down', amount: 300 }])
+  const scrolledBottom = await runtime.execute(undefined, { action: 'scroll', doc_id: id, direction: 'bottom' })
+  assert.match(scrolledBottom, /Scroll position: x=0, y=2280 \(page 1280x3000, viewport 1280x720; at bottom\)/)
+  const scrolledRight = await runtime.execute(undefined, { action: 'scroll', doc_id: id, direction: 'right', amount: 300 })
+  assert.match(scrolledRight, /horizontal axis has no scroll range/)
 
   const back = await runtime.execute(undefined, { action: 'back', doc_id: id })
   assert.match(back, /Action back completed/)
@@ -863,6 +1156,284 @@ test('browser mode opens a live page with controls and supports interaction', as
 
   await runtime.execute(undefined, { action: 'close', doc_id: id })
   assert.equal(fake.record.closes, 1)
+})
+
+test('scroll helper uses instant scrolling and reports the updated position without lag', () => {
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const state = { x: 0, y: 0 }
+  const maxY = 36414
+  const observeInstant = (options) => {
+    assert.equal(options.behavior, 'instant')
+  }
+  const windowStub = {
+    get scrollX() { return state.x },
+    get scrollY() { return state.y },
+    get innerWidth() { return 1280 },
+    get innerHeight() { return 720 },
+    scrollTo(options) {
+      observeInstant(options)
+      state.x = Math.max(0, Math.min(0, options.left ?? state.x))
+      state.y = Math.max(0, Math.min(maxY, options.top ?? state.y))
+    },
+    scrollBy(options) {
+      observeInstant(options)
+      state.x = Math.max(0, Math.min(0, state.x + (options.left ?? 0)))
+      state.y = Math.max(0, Math.min(maxY, state.y + (options.top ?? 0)))
+    },
+  }
+  const documentStub = {
+    documentElement: { scrollWidth: 1265, scrollHeight: maxY + 720 },
+    body: {},
+  }
+  globalThis.window = windowStub
+  globalThis.document = documentStub
+  try {
+    assert.equal(scrollPageInPage({ direction: 'down', amount: 900 }).y, 900)
+    assert.equal(scrollPageInPage({ direction: 'down', amount: 900 }).y, 1800)
+    assert.equal(scrollPageInPage({ direction: 'bottom' }).y, maxY)
+    assert.equal(scrollPageInPage({ direction: 'top' }).y, 0)
+    assert.equal(readScrollPositionInPage().y, 0)
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test('scroll bottom uses max html/body height with client viewport and top preserves horizontal position', () => {
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const state = { x: 350, y: 300 }
+  const maxX = 2661 - 1265
+  const maxY = 1650 - 705
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value))
+  const windowStub = {
+    get scrollX() { return state.x },
+    get scrollY() { return state.y },
+    get innerWidth() { return 1280 },
+    get innerHeight() { return 720 },
+    scrollTo(options) {
+      assert.equal(options.behavior, 'instant')
+      state.x = clamp(options.left ?? state.x, 0, maxX)
+      state.y = clamp(options.top ?? state.y, 0, maxY)
+    },
+    scrollBy(options) {
+      assert.equal(options.behavior, 'instant')
+      state.x = clamp(state.x + (options.left ?? 0), 0, maxX)
+      state.y = clamp(state.y + (options.top ?? 0), 0, maxY)
+    },
+  }
+  const documentStub = {
+    documentElement: { scrollWidth: 2661, scrollHeight: 705, clientWidth: 1265, clientHeight: 705 },
+    body: { scrollWidth: 2661, scrollHeight: 1650 },
+  }
+  globalThis.window = windowStub
+  globalThis.document = documentStub
+  try {
+    const bottom = scrollPageInPage({ direction: 'bottom' })
+    assert.equal(bottom.x, 350)
+    assert.equal(bottom.y, maxY)
+    assert.equal(bottom.viewportWidth, 1265)
+    assert.equal(bottom.viewportHeight, 705)
+    assert.equal(
+      formatScrollPosition(bottom, 'bottom'),
+      'Scroll position: x=350, y=945 (page 2661x1650, viewport 1265x705; at bottom)',
+    )
+
+    const top = scrollPageInPage({ direction: 'top' })
+    assert.equal(top.x, 350)
+    assert.equal(top.y, 0)
+    assert.match(formatScrollPosition(top, 'top'), /x=350, y=0 .*at top/)
+
+    state.y = 500
+    const read = readScrollPositionInPage()
+    assert.equal(read.viewportWidth, 1265)
+    assert.equal(read.viewportHeight, 705)
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test('select action chooses an option and reports selected text and focus changes', async t => {
+  let state = { value: 'red', selected: 'Red', focused: false }
+  const selectedCalls = []
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/form',
+      content: async () => '<html><head><title>Form</title></head><body><label>Color<select><option>Red</option><option>Blue</option></select></label></body></html>',
+      evaluate: async (fn, ...args) => {
+        if (fn?.name === 'extractControlsInPage') {
+          return {
+            title: 'Form',
+            controls: [{ ref: 1, uid: 'c1', tag: 'select', label: 'Color', value: state.value, selected: state.selected }],
+            focus: state.focused ? { ref: 1, tag: 'select', label: 'Color' } : undefined,
+            readyState: 'complete',
+            docToken: 'tok-form',
+            href: 'http://127.0.0.1/form',
+          }
+        }
+        if (fn?.name === 'findLabelTargetInPage') return { found: true }
+        return undefined
+      },
+      locator: (selector) => {
+        const locator = {
+          first() { return locator },
+          async count() { return 1 },
+          async evaluate(fn, arg) {
+            if (fn?.name !== 'selectOptionInPage') return undefined
+            assert.match(selector, /data-dsh-web-run-ref="1"|data-dsh-web-run-label-target="1"/)
+            if (arg === 'Blue' || arg === 'blue') return { ok: true, index: 1, value: 'blue', label: 'Blue' }
+            if (arg === 'Red' || arg === 'red') return { ok: true, index: 0, value: 'red', label: 'Red' }
+            if (arg === 'Disabled') return { ok: false, reason: 'option-disabled', value: 'disabled', label: 'Disabled' }
+            return {
+              ok: false,
+              reason: 'not-found',
+              options: [{ value: 'red', label: 'Red' }, { value: 'blue', label: 'Blue' }, { value: 'disabled', label: 'Disabled', disabled: true }],
+            }
+          },
+          async selectOption(option, options) {
+            selectedCalls.push({ option, timeout: options?.timeout })
+            if (option.index === 1) state = { value: 'blue', selected: 'Blue', focused: true }
+            if (option.index === 0) state = { value: 'red', selected: 'Red', focused: true }
+          },
+          async click() {},
+          async fill() {},
+          async press() {},
+        }
+        return locator
+      },
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) {
+      return { ok: true, status: 200, url, headers: {}, html: '<html></html>', truncated: false, timedOut: false, session }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/form', mode: 'browser' })
+  assert.match(opened, /\[1\] select "Color" value="red" selected="Red"/)
+  const id = docIdFrom(opened)
+
+  const selected = await runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Blue' })
+  assert.match(selected, /Action select completed/)
+  assert.match(selected, /Focus: \[1\] select "Color"/)
+  assert.match(selected, /~ \[1\] select "Color" value="blue" selected="Blue"/)
+  assert.deepEqual(selectedCalls.at(-1).option, { index: 1 })
+
+  const selectedByLabel = await runtime.execute(undefined, { action: 'select', doc_id: id, label: 'Color', text: 'red' })
+  assert.match(selectedByLabel, /selected="Red"/)
+  assert.doesNotMatch(selectedByLabel, /Focus:/)
+  assert.deepEqual(selectedCalls.at(-1).option, { index: 0 })
+
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Missing' }),
+    /no option matches label or value "Missing"; available options: "Red" \(value "red"\), "Blue" \(value "blue"\), "Disabled" \(value "disabled"\) \[disabled\]/,
+  )
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Disabled' }),
+    /option "Disabled" \(value "disabled"\) is disabled; choose an enabled option/,
+  )
+  assert.equal(selectedCalls.at(-1).option.index, 0)
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: '' }),
+    /select requires a non-empty option label or value in text/,
+  )
+})
+
+test('selectOptionInPage reports disabled options and disabled optgroups as option-disabled', () => {
+  const document = domino.createDocument(
+    '<select id="pick"><option value="a">Alpha</option><option value="b" disabled>Beta</option>'
+    + '<optgroup label="Group" disabled><option value="c">Gamma</option></optgroup></select>',
+  )
+  const select = document.querySelector('select')
+  assert.deepEqual(selectOptionInPage(select, 'Alpha'), { ok: true, index: 0, value: 'a', label: 'Alpha' })
+  assert.deepEqual(selectOptionInPage(select, 'b'), {
+    ok: false,
+    reason: 'option-disabled',
+    index: 1,
+    value: 'b',
+    label: 'Beta',
+  })
+  const grouped = selectOptionInPage(select, 'Gamma')
+  assert.equal(grouped.ok, false)
+  assert.equal(grouped.reason, 'option-disabled')
+  assert.equal(grouped.label, 'Gamma')
+  const missing = selectOptionInPage(select, 'Missing')
+  assert.equal(missing.ok, false)
+  assert.equal(missing.reason, 'not-found')
+  assert.equal(missing.options.find(option => option.value === 'b').disabled, true)
+  assert.equal(selectOptionInPage(null, 'Alpha').reason, 'not-select')
+})
+
+test('type fails fast when its target or focused element is not editable', async t => {
+  let focusInfo = { editable: false, tag: 'input', type: 'text', readOnly: true, reason: 'readonly' }
+  const typed = []
+  const locatorInfo = { tag: 'input', type: 'text', disabled: false, editable: false, editReason: 'readonly' }
+  const session = {
+    page: {
+      url: () => 'http://127.0.0.1/form',
+      content: async () => '<html><head><title>Form</title></head><body><h1>Form</h1><input readonly value="fixed"></body></html>',
+      evaluate: async (fn) => {
+        if (fn?.name === 'extractControlsInPage') {
+          return { title: 'Form', controls: [{ ref: 1, tag: 'input', type: 'text', label: 'Fixed', value: 'fixed' }], readyState: 'complete', docToken: 'tok-form', href: 'http://127.0.0.1/form' }
+        }
+        if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-form', href: 'http://127.0.0.1/form', readyState: 'complete' }
+        if (fn?.name === 'readFocusEditabilityInPage') return focusInfo
+        return undefined
+      },
+      locator: () => {
+        const locator = {
+          first() { return locator },
+          async count() { return 1 },
+          async evaluate(fn) {
+            if (fn?.name === 'inspectTargetInPage') return locatorInfo
+            return undefined
+          },
+          async fill(text) { typed.push(text) },
+          async click() {},
+          async press() {},
+        }
+        return locator
+      },
+      keyboard: { async type(text) { typed.push(text) }, async press() {} },
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() {},
+  }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: '<html></html>', truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/form', mode: 'browser' })
+  const id = docIdFrom(opened)
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'type', doc_id: id, text: 'nope' }),
+    /type has no target and the focused element is not editable \(readonly\); focus an editable control or pass ref, selector, or label/,
+  )
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'type', doc_id: id, ref: 1, text: 'nope' }),
+    /type target is not editable \(readonly\); choose an editable control/,
+  )
+  assert.equal(typed.length, 0)
+  focusInfo = { editable: true, tag: 'input', type: 'text', disabled: false, readOnly: false }
+  const ok = await runtime.execute(undefined, { action: 'type', doc_id: id, text: 'written' })
+  assert.match(ok, /Action type completed/)
+  assert.deepEqual(typed, ['written'])
 })
 
 test('history actions accept a timeout only after the page navigated', async t => {
@@ -1226,6 +1797,8 @@ test('plugin apply registers web_run with model-facing rules in its schema and v
   assert.equal(registered.length, 1)
   assert.equal(registered[0].name, 'web_run')
   assert.deepEqual(registered[0].parameters.properties.response_length.enum, ['short', 'medium', 'long'])
+  assert.ok(registered[0].parameters.properties.action.enum.includes('select'))
+  assert.match(registered[0].parameters.properties.text.description, /select/)
   assert.equal(registered[0].parameters.properties.lineno.type, 'integer')
   assert.equal(registered[0].host, 'independent')
   assert.equal(registered[0].guidance, undefined)
@@ -1342,7 +1915,16 @@ function liveBrowserFixture() {
               throw new Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.')
             }
             record.scrolls.push(args)
-            return undefined
+            const request = args[0] ?? {}
+            const amount = request.amount ?? 600
+            const y = request.direction === 'bottom'
+              ? 2280
+              : request.direction === 'top'
+                ? 0
+                : request.direction === 'up'
+                  ? Math.max(0, 300 - amount)
+                  : amount
+            return { x: 0, y, scrollWidth: 1280, scrollHeight: 3000, viewportWidth: 1280, viewportHeight: 720 }
           }
           return undefined
         },
@@ -1825,6 +2407,120 @@ test('short rendered pages with script markers are not reported as unrendered sh
   assert.match(opened, /# todos/)
   assert.doesNotMatch(opened, /still looks like an unrendered JavaScript shell/)
   assert.equal(waits, 0, 'rendered short pages should not trigger shell settling')
+})
+
+test('short static pages with two classic scripts are not reported as unrendered shells', async t => {
+  let waits = 0
+  const html = '<html><head><title>The Internet</title></head><body>'
+    + '<a href="#content">Skip to content</a><h3>Add/Remove Elements</h3>'
+    + '<button onclick="addElement()">Add Element</button>'
+    + '<a href="https://elementalselenium.com/">Elemental Selenium</a>'
+    + '<script src="/js/jquery.js"></script><script src="/js/functions.js"></script></body></html>'
+  const page = {
+    url: () => 'http://127.0.0.1/add_remove_elements/',
+    content: async () => html,
+    evaluate: async (fn) => fn?.name === 'extractControlsInPage'
+      ? { title: 'The Internet', controls: [{ ref: 1, tag: 'button', label: 'Add Element' }], readyState: 'complete' }
+      : { token: 'tok-internet', href: 'http://127.0.0.1/add_remove_elements/', readyState: 'complete' },
+    waitForLoadState: async () => { waits += 1 },
+    waitForTimeout: async () => { waits += 1 },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const fakeBrowser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 500 }), { browser: fakeBrowser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/add_remove_elements/', mode: 'browser' })
+  assert.match(opened, /Add\/Remove Elements/)
+  assert.doesNotMatch(opened, /still looks like an unrendered JavaScript shell/)
+  assert.equal(waits, 0)
+})
+
+test('browser outline notes when control extraction reached maxControls', async t => {
+  const controls = [
+    { ref: 1, tag: 'button', label: 'One' },
+    { ref: 2, tag: 'button', label: 'Two' },
+  ]
+  const page = {
+    url: () => 'http://127.0.0.1/many-controls',
+    content: async () => '<html><head><title>Many</title></head><body><button>One</button><button>Two</button><button>Three</button></body></html>',
+    evaluate: async (fn) => {
+      if (fn?.name === 'extractControlsInPage') {
+        return { title: 'Many', controls, truncated: true, readyState: 'complete', docToken: 'tok-many', href: 'http://127.0.0.1/many-controls' }
+      }
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-many', href: 'http://127.0.0.1/many-controls', readyState: 'complete' }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => {},
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: '<html></html>', truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig({ maxControls: 2 }), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/many-controls', mode: 'browser', response_length: 'long' })
+  assert.match(opened, /control extraction reached maxControls; additional visible controls may exist without refs/)
+})
+
+test('first browser snapshot waits briefly for hydration to replace DOM nodes', async t => {
+  let hydrated = false
+  let signatures = 0
+  let waits = 0
+  const initialHtml = '<html><head><title>Docs</title><script type="module" src="/app.js"></script></head>'
+    + '<body><h1>Locators</h1><p>' + 'visible docs '.repeat(30) + '</p><button>Search (Meta+k)</button></body></html>'
+  const hydratedHtml = initialHtml.replace('Search (Meta+k)', 'Search (Control+k)')
+  const page = {
+    url: () => 'http://127.0.0.1/docs',
+    content: async () => hydrated ? hydratedHtml : initialHtml,
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') {
+        return { token: 'tok-docs', href: 'http://127.0.0.1/docs', readyState: 'complete' }
+      }
+      if (fn?.name === 'readDomStabilitySignatureInPage') {
+        signatures += 1
+        if (signatures >= 2) hydrated = true
+        return {
+          signature: hydrated ? 'new' : 'old',
+          href: 'http://127.0.0.1/docs',
+          readyState: 'complete',
+        }
+      }
+      if (fn?.name === 'extractControlsInPage') {
+        return {
+          title: 'Docs',
+          docToken: 'tok-docs',
+          href: 'http://127.0.0.1/docs',
+          readyState: 'complete',
+          controls: [{
+            ref: 1,
+            uid: hydrated ? 'new' : 'old',
+            tag: 'button',
+            label: hydrated ? 'Search (Control+k)' : 'Search (Meta+k)',
+          }],
+        }
+      }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => { waits += 1 },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const browser = {
+    async openLive(url) { return { ok: true, status: 200, url, headers: {}, html: initialHtml, truncated: false, timedOut: false, session } },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 2000 }), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/docs', mode: 'browser' })
+  assert.match(opened, /Search \(Control\+k\)/)
+  assert.doesNotMatch(opened, /Search \(Meta\+k\)/)
+  assert.ok(waits >= 2, `expected hydration stability polls, got ${waits}`)
+  assert.ok(signatures >= 3, `expected repeated signature reads, got ${signatures}`)
 })
 
 test('actions wait for request and navigation activity triggered by the action before snapshotting', async t => {

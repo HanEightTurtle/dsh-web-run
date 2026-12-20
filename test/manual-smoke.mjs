@@ -89,6 +89,7 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   assert.match(clicked, /Counted/)
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: interactiveId, direction: 'down', amount: 10 })
   assert.match(scrolled, /Action scroll completed/)
+  assert.match(scrolled, /Scroll position:/)
 
   const proxied = await runtimeFor(origin, true).execute(undefined, { action: 'open', url: proxyOrigin + '/spa', mode: 'auto' })
   assert.match(proxied, /Rendered by JS/)

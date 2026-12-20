@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import domino from '@mixmark-io/domino'
 import {
   classifyContentType,
   decodeBody,
@@ -13,6 +14,7 @@ import {
   prepareHtmlForConversion,
 } from '../lib/policy.js'
 import {
+  challengeEvidence,
   escalationReason,
   looksLikeChallenge,
   looksLikeShell,
@@ -157,6 +159,15 @@ test('looksLikeChallenge recognizes error, soft and localized challenge pages', 
   assert.equal(looksLikeChallenge(200, headers(), '<html><body>请完成安全验证后继续访问</body></html>'), true)
   assert.equal(looksLikeChallenge(200, headers(), '<html><body>' + '作者讨论了 CAPTCHA 的历史与实现。'.repeat(80) + '</body></html>'), false)
   assert.equal(looksLikeChallenge(404, headers(), '<h1>gone</h1>'), false)
+})
+
+test('looksLikeChallenge ignores challenge words inside scripts and reports marker evidence', () => {
+  const scriptOnly = '<html><head><title>Repo</title><script>var msg = "captcha challenge";</script></head>'
+    + '<body><h1>Repository</h1><p>Normal small page</p></body></html>'
+  assert.equal(looksLikeChallenge(200, headers(), scriptOnly), false)
+  const evidence = challengeEvidence(200, headers(), '<html><title>Just a moment...</title><body>checking your browser</body></html>')
+  assert.deepEqual(evidence, { kind: 'marker', marker: 'just a moment' })
+  assert.equal(challengeEvidence(403, headers({ 'cf-mitigated': 'challenge' }), '<h1>blocked</h1>')?.kind, 'header')
 })
 
 test('escalationReason stays quiet for ordinary pages and text', () => {
@@ -388,7 +399,8 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
   const searchInput = make('input', { type: 'search', placeholder: 'Search Wikipedia' })
   const searchButton = make('button', {}, { innerText: 'Search' })
   const disabledButton = make('button', { disabled: '' }, { innerText: 'Go', disabled: true })
-  const elements = [toggleLabel, checkbox, allLink, searchInput, searchButton, disabledButton]
+  const colorSelect = make('select', {}, { innerText: '', labels: [{ innerText: 'Color' }] })
+  const elements = [toggleLabel, checkbox, allLink, searchInput, searchButton, disabledButton, colorSelect]
   const document = {
     querySelectorAll(selector) {
       if (selector === '[data-dsh-web-run-label-target]') {
@@ -426,6 +438,11 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
     assert.equal(clickResult.found, true)
     assert.equal(searchButton.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(searchInput.getAttribute('data-dsh-web-run-label-target'), null)
+
+    const selectResult = findLabelTargetInPage({ label: 'Color', action: 'select' })
+    assert.equal(selectResult.found, true)
+    assert.equal(colorSelect.getAttribute('data-dsh-web-run-label-target'), '1')
+    assert.equal(findLabelTargetInPage({ label: 'Search', action: 'select' }).found, false)
 
     const disabled = findLabelTargetInPage({ label: 'Go', action: 'click' })
     assert.deepEqual(disabled, { found: false, reason: 'disabled' })
@@ -471,6 +488,31 @@ test('findLabelTargetInPage matches aria-labelledby accessible names', () => {
     const result = findLabelTargetInPage({ label: 'Email address', action: 'type' })
     assert.equal(result.found, true)
     assert.equal(input.getAttribute('data-dsh-web-run-label-target'), '1')
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
+test('findLabelTargetInPage fails fast for labels whose associated control is disabled', () => {
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  const document = domino.createDocument(
+    '<label for="disabled-text">Disabled input</label>'
+    + '<input id="disabled-text" type="text" disabled>'
+    + '<label id="wrapped-label">Wrapped control<button disabled>Wrapped button</button></label>',
+  )
+  globalThis.document = document
+  globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
+  try {
+    const byFor = findLabelTargetInPage({ label: 'Disabled input', action: 'click' })
+    assert.deepEqual(byFor, { found: false, reason: 'disabled' })
+    assert.equal(document.querySelector('label').getAttribute('data-dsh-web-run-label-target'), null)
+    const wrapped = findLabelTargetInPage({ label: 'Wrapped control', action: 'click' })
+    assert.deepEqual(wrapped, { found: false, reason: 'disabled' })
+    assert.equal(document.getElementById('wrapped-label').getAttribute('data-dsh-web-run-label-target'), null)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
@@ -566,5 +608,80 @@ test('extractControlsInPage prefers associated labels and does not use a text in
     else globalThis.document = previousDocument
     if (previousWindow === undefined) delete globalThis.window
     else globalThis.window = previousWindow
+  }
+})
+
+test('extractControlsInPage marks truncated control extraction at maxControls', () => {
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  const previousToken = globalThis.__dshWebRunDocToken
+  const previousRefs = globalThis.__dshWebRunControlRefs
+  globalThis.__dshWebRunDocToken = 'truncated-controls-test'
+  delete globalThis.__dshWebRunControlRefs
+  const document = domino.createDocument('<button>One</button><button>Two</button><button>Three</button>')
+  globalThis.document = document
+  globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
+  try {
+    const limited = extractControlsInPage(2)
+    assert.equal(limited.controls.length, 2)
+    assert.equal(limited.truncated, true)
+    const complete = extractControlsInPage(3)
+    assert.equal(complete.controls.length, 3)
+    assert.equal(complete.truncated, false)
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousToken === undefined) delete globalThis.__dshWebRunDocToken
+    else globalThis.__dshWebRunDocToken = previousToken
+    if (previousRefs === undefined) delete globalThis.__dshWebRunControlRefs
+    else globalThis.__dshWebRunControlRefs = previousRefs
+  }
+})
+
+test('extractControlsInPage keeps stable non-reused refs and reports select labels, selection and focus', () => {
+  const previousDocument = globalThis.document
+  const previousWindow = globalThis.window
+  const previousToken = globalThis.__dshWebRunDocToken
+  const previousRefs = globalThis.__dshWebRunControlRefs
+  globalThis.__dshWebRunDocToken = 'stable-ref-test'
+  delete globalThis.__dshWebRunControlRefs
+  const document = domino.createDocument(
+    '<label id="wrap">Pick color<select id="color" name="color"><option value="red">Red</option>'
+    + '<option value="blue">Blue</option></select></label><button id="go">Go</button>',
+  )
+  const select = document.querySelector('select')
+  select.value = 'blue'
+  select.selectedIndex = 1
+  Object.defineProperty(document, 'activeElement', { value: select, configurable: true })
+  globalThis.document = document
+  globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
+  try {
+    const first = extractControlsInPage(10)
+    const selectControl = first.controls.find(control => control.tag === 'select')
+    const goControl = first.controls.find(control => control.tag === 'button')
+    assert.equal(selectControl.label, 'Pick color')
+    assert.equal(selectControl.value, 'blue')
+    assert.equal(selectControl.selected, 'Blue')
+    assert.equal(selectControl.ref, 1)
+    assert.equal(goControl.ref, 2)
+    assert.deepEqual(first.focus, { ref: 1, tag: 'select', label: 'Pick color' })
+
+    select.remove()
+    const replacement = document.createElement('button')
+    replacement.textContent = 'New'
+    document.body.appendChild(replacement)
+    const second = extractControlsInPage(10)
+    assert.deepEqual(second.controls.map(control => [control.label, control.ref]), [['Go', 2], ['New', 3]])
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousToken === undefined) delete globalThis.__dshWebRunDocToken
+    else globalThis.__dshWebRunDocToken = previousToken
+    if (previousRefs === undefined) delete globalThis.__dshWebRunControlRefs
+    else globalThis.__dshWebRunControlRefs = previousRefs
   }
 })

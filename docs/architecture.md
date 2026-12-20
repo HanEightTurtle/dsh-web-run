@@ -52,9 +52,13 @@ targets, and page content is labeled as external, untrusted data.
   interactive controls with refs (`[1] button "Submit"`, `[2] input (text) ...`),
   including links, buttons, inputs, selects, textareas, summary and ARIA
   interactive roles. Control labels use accessible names, including associated
-  `<label>` text; text and password input values are not reused as labels.
-  Refs are reassigned after every browser action, so use the refs from the
-  latest result. Password input values are never emitted. Visually hidden
+  `<label>` text with embedded controls/option text stripped; text and password
+  input values are not reused as labels. Select controls also report the
+  selected option's visible text (`value="blue" selected="Blue"`). Refs are
+  stable element ids for the document generation: existing controls keep their
+  ref, and removed refs are never reused by later controls, so a stale ref fails
+  instead of targeting a different element. Password input values are never
+  emitted. Visually hidden
   native controls (for example an `opacity: 0` checkbox over a styled label)
   are intentionally omitted from the outline; target them with `selector` or by
   their associated visible `label` (a `<label for=...>` or a wrapping label).
@@ -77,15 +81,31 @@ targets, and page content is labeled as external, untrusted data.
   controls by accessible text: exact interactive matches win over substring
   matches, a visible `<label>` resolves to its associated control, and a missing
   or disabled match fails immediately with a hint instead of waiting for the
-  action timeout. For `type`, label targets consider fillable controls only.
+  action timeout; a visible `<label>` whose associated control is disabled also
+  counts as disabled. Resolved disabled targets fail fast before the browser
+  action runs. For `type`, label targets consider fillable controls only;
+  for `select`, only `<select>` controls match a label target.
   Waits for navigation/DOM updates (`actionSettleMs`), then refreshes the
   document and controls.
 - **`type`** — optional target (`ref`/`selector`/`label`) plus `text` and
-  optional `submit: true` to press Enter afterwards.
+  optional `submit: true` to press Enter afterwards. Disabled or non-editable
+  targets fail fast; without a target, typing requires the focused element to be
+  editable or fails with a hint instead of reporting empty keystrokes as success.
+- **`select`** — a target (`ref`/`selector`/`label`) plus `text` naming the
+  option to choose by visible label or value (exact match first, then
+  case-insensitive). Selection is applied by option index; missing options fail
+  immediately with up to eight available options listed, and a non-`<select>`
+  target, disabled select, or disabled option/optgroup option is rejected fast.
 - **`press`** — `key` (for example `Enter`, `Escape`, `Tab`, `ArrowDown`) with an
   optional target.
 - **`scroll`** — `direction` (`up`, `down`, `left`, `right`, `top`, `bottom`) and
-  `amount` pixels (default 600).
+  `amount` pixels (default 600). Scrolling uses explicit instant scroll behavior
+  and re-reads the final position after action settling. `top`/`bottom` preserve
+  the horizontal position; `left`/`right` preserve the vertical position.
+  `bottom` uses the larger of the html/body scroll heights and the client
+  viewport height; viewport dimensions/bounds exclude scrollbars. Results
+  include position, page/viewport dimensions, edge state and a no-scroll-range
+  note for the requested axis.
 - **`back` / `forward` / `reload`** — browser history/navigation, followed by a
   refreshed snapshot. History traversal resolves at navigation commit or as soon
   as the URL changes, and a restored document whose `readyState` is already
@@ -96,23 +116,31 @@ targets, and page content is labeled as external, untrusted data.
 - **`close`** — discards the document and closes its live browser context (if
   any).
 
+Click, type, select, and press results include a `Focus: [ref] ...` line when
+the focused interactive control changed.
+
 Browser actions run against the live page rather than a downloaded copy; a
 click, form submission, or SPA route change is reflected in the refreshed
 Markdown, headings, links and controls. To keep repeated interactions cheap, an
 action that stays on the same URL reports only heading and control changes
-since the previous snapshot (`Heading changes`, `Control changes`, or
+since the previous snapshot, plus a `Content changed` line when the stored body
+changed (`Heading changes`, `Control changes`, or
 `Controls: unchanged` when the same refs still refer to the same elements; that
 result keeps the previous refs valid instead of asking for an extra `outline`).
-Controls carry a per-document identity scoped to a document-generation token,
-so reordered identical controls are reported as ref changes and a same-URL
-reload returns a full snapshot instead of “unchanged”; duplicate headings are
-paired by occurrence so removals are reported. Change lists are bounded by the
-effective budget and say how many changes were omitted (pointing to `outline`
-with `response_length: "long"`). After a URL change or document replacement the
-action returns full headings and controls within the effective budget. Refs are
-reassigned after every action; use only refs shown in the latest result (or the
-previously valid refs when controls are reported unchanged), and call `outline`
-to list or refresh them. A page snapshot is bounded by `maxHtmlChars`,
+Refs are per-document stable element ids scoped to a document-generation token:
+reordered or rebuilt controls that are still the same elements keep their ref
+and a same-URL reload returns a full snapshot instead of “unchanged”; removed
+refs are never reused; duplicate headings are paired by occurrence so removals
+are reported. When a DOM rebuild replaces identical controls with new nodes,
+unmatched additions and removals are paired by rendered state. Change lists are
+bounded by the effective budget and say how many changes were omitted (pointing
+to `outline` with `response_length: "long"`). After a URL change or document
+replacement the action returns full headings and controls within the effective
+budget. Use refs from the latest outline/result and call `outline` after
+DOM-changing actions to confirm current controls and refs. Same-URL action
+results state that existing control refs remain valid unless removed; a
+document replacement returns a full snapshot and states that ref numbering is
+fresh for the new document. A page snapshot is bounded by `maxHtmlChars`,
 `maxBodyChars` and the output limits above, and a snapshot is retried or
 rejected when the URL, document-generation marker or navigation sequence
 changes while the body and controls are being read. Driver URL and in-page href
@@ -121,7 +149,12 @@ that `location.href` omits do not look like a navigation race. Shell-like live
 pages get a bounded conditional wait (`renderSettleMs`, capped by
 `browserTimeoutMs`) for asynchronous rendering before snapshots, and action-
 triggered request/navigation activity must go quiet first; a snapshot that
-still looks unrendered says to call `outline` to refresh it.
+still looks unrendered says to call `outline` to refresh it. A browser
+`open`/`reload` of a hydration-capable page (framework markers, module or
+dynamic scripts) also polls a cheap DOM node-identity signature for two
+consecutive stable polls before the first snapshot, bounded by
+`renderSettleMs` and the request deadline, so early refs survive hydration node
+replacement.
 
 ## Document and browser lifecycle
 
@@ -237,9 +270,16 @@ request:
 
 When the browser tier fails after a challenge-page HTTP result, the call throws
 a `WebError` describing the anti-bot challenge rather than returning the
-challenge page as content. A shell whose rendered visible text is unchanged
-from the HTTP shell is reported as an unresolved shell error; equal-length
-content changes such as `Loading...` to `Sync JS` count as rendered content.
+challenge page as content; the error/debug evidence names the matched static
+marker (weak phrases are matched against visible text only, not inline scripts).
+For an HTTP-classified shell, the browser first waits (bounded by
+`renderSettleMs`, extended while tracked request activity is pending up to
+`browserTimeoutMs`/deadline) until the live page's visible text differs from the
+HTTP shell or is no longer shell-like, using the same shell predicate as HTTP
+escalation, so slow-rendering classic-script pages are not misreported. A shell
+whose rendered visible text is still unchanged after that wait is reported as
+an unresolved shell error; equal-length content changes such as `Loading...` to
+`Sync JS` count as rendered content.
 
 The browser tier drives a real Chromium in-process through `patchright` only
 (same API as Playwright, patched against automation detection). It snapshots

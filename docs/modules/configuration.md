@@ -87,9 +87,9 @@ default.
 | `maxDocuments` | `8` | Maximum open documents per agent/session; LRU evicted. |
 | `documentTtlMs` | `1800000` | Idle expiry for documents and live pages; `0` disables. |
 | `actionSettleMs` | `250` | Wait after a browser interaction before snapshotting. |
-| `renderSettleMs` | `2000` | Maximum conditional wait for a shell-like live page to finish asynchronous rendering, or for request/navigation activity triggered by a browser action to go quiet, before snapshotting; `0` disables these waits, and each wait never exceeds `browserTimeoutMs` or the request deadline. |
+| `renderSettleMs` | `2000` | Conditional wait for a shell-like live page to finish asynchronous rendering, for hydration DOM nodes to stabilize before an `open`/`reload` first snapshot, or for request/navigation activity triggered by a browser action to go quiet, before snapshotting; `0` disables these waits, and each wait never exceeds `browserTimeoutMs` or the request deadline. An `auto`-mode HTTP shell fallback may extend the wait past `renderSettleMs` while tracked request activity is pending, up to `browserTimeoutMs`/deadline. |
 | `maxOutlineItems` | `40` | Ceiling for outline headings per result; scaled by `response_length` (short 10, medium 24). |
-| `maxControls` | `30` | Ceiling for browser controls extracted and assigned refs per snapshot; displayed controls are scaled by `response_length` (short 15, medium 20). Use `outline` with `response_length: "long"` to show more. |
+| `maxControls` | `30` | Ceiling for browser controls extracted and assigned refs per snapshot; displayed controls are scaled by `response_length` (short 15, medium 20). Use `outline` with `response_length: "long"` to show more. When extraction hits this ceiling, the controls list adds a note that more controls may exist without refs (target them with `selector`/`label` or raise this limit). |
 | `maxLinks` | `30` | Ceiling for HTTP links shown in outline; scaled by `response_length` (short 8, medium 18). |
 | `maxFindMatches` | `20` | Ceiling for matching lines returned by `find`; scaled by `response_length` (short 10, medium 15). |
 | `findContextChars` | `100` | Ceiling for characters per `find` snippet; scaled by `response_length` (short 75, medium 90). |

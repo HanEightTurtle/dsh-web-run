@@ -14,11 +14,18 @@ a live patchright-driven Chromium page:
   budgets for one call without exceeding configured ceilings.
 - `outline`: list headings plus links (HTTP) or visible interactive controls
   with numeric refs (browser).
-- `find` / `read_range`: search the stored document or read a bounded line
-  range without returning the whole page.
-- `click`, `type`, `press`, `scroll`, `back`, `forward`, `reload`: operate on a
-  live browser page by control ref, CSS selector, or visible label. Results
-  report only heading/control changes when the URL stays the same.
+- `find` / `read_range`: search the stored document (visible wording matches
+  even when Markdown escapes symbols) or read a bounded line range without
+  returning the whole page.
+- `click`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `reload`:
+  operate on a live browser page by control ref, CSS selector, or visible label.
+  Control refs stay stable for a document and removed refs are never reused.
+  Results report bounded content/heading/control changes and focus moves when
+  the URL stays the same. Disabled targets/options and non-editable `type`
+  targets fail fast instead of waiting for the action timeout; untargeted
+  `type` requires an editable focused element. When control extraction reaches
+  `maxControls`, the controls list notes that more controls may exist without
+  refs.
 - `close`: close a document and any live browser page behind it.
 
 Static HTTP documents support `open`, `outline`, `find`, `read_range`, and `close`.
@@ -35,9 +42,15 @@ document mid-read. Both HTTP and browser tiers strip non-content HTML and cap
 source HTML at `maxHtmlChars` before conversion, then cap the stored Markdown at
 `maxBodyChars`; truncated results name the limit that applied. A shell-like
 browser page waits up to `renderSettleMs` for asynchronous rendering before the
-first snapshot after open or reload; actions that trigger request/navigation
-activity wait for it to go quiet, while still-unrendered snapshots say to call
-`outline` to refresh.
+first snapshot after open or reload, and hydration/framework pages wait a
+bounded time for DOM nodes to stabilize so early control refs survive hydration;
+an `auto`-mode shell waits for live visible text to change from the HTTP shell
+(extending past `renderSettleMs` while request activity is pending, up to
+`browserTimeoutMs`) before an unresolved-shell error is reported, and
+an empty HTTP document with an explicit `lineno` points to `browser`/`auto`
+instead of a bare line-bounds error;
+actions that trigger request/navigation activity wait for it to go quiet, while
+still-unrendered snapshots say to call `outline` to refresh.
 
 Browser pages open as an **ordinary page** by default: a local launch uses one
 persistent profile (`launchPersistentContext`, directory configured by

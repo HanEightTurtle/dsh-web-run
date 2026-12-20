@@ -25,10 +25,15 @@ This page carries the operational limits of `web_run`. Architecture and lifecycl
   or a stealth browser behind the endpoint when that matters.
 - A browserless/Chromium image does not solve Cloudflare interactive challenges
   by itself. A page that remains behind a challenge is reported as an error
-  instead of being returned as if it were content.
-- Ref-based browser targets are tied to the latest snapshot; after a navigation
-  or DOM-changing action, call `outline` (or use the refreshed refs returned by
-  the action) before clicking another element.
+  instead of being returned as if it were content. Weak challenge phrases are
+  matched only against visible text (inline scripts/data mentioning "captcha"
+  do not trigger it); errors/debug logs include the matched static marker.
+- Control refs are stable per document generation and removed refs are never
+  reused, so a stale ref fails instead of targeting another control. After a
+  navigation or DOM-changing action, use the refs shown in the latest result or
+  call `outline` to confirm current controls. A full reload or cross-document
+  navigation starts a new document generation, so ref numbers restart and
+  pre-reload numeric refs must not be reused.
 - **Normal endpoint pages reuse the endpoint browser's default context.** They
   share its cookies/storage and inherit its proxy, User-Agent, TLS, download and
   service-worker settings. The explicit browser `proxy` setting is ignored in
@@ -81,10 +86,22 @@ This page carries the operational limits of `web_run`. Architecture and lifecycl
   document/fetch/xhr/script activity or a main-frame navigation also waits for
   that activity to go quiet, without adding a fixed delay to actions that do
   nothing. Pages with short but already rendered content (for example a small
-  interactive SPA page below `minTextChars`) are not treated as unrendered
-  shells. If a snapshot still looks like an unrendered JavaScript shell, the
+  interactive SPA page below `minTextChars`, or a short static page with classic
+  scripts) are not treated as unrendered shells. The pending hint requires
+  explicit shell evidence (app mount marker, empty mount point, dynamic/module
+  script or framework markup), not only two classic scripts. If a snapshot still
+  looks like an unrendered JavaScript shell, the
   result says so and recommends `outline` to refresh; content that arrives
-  after the wait still needs that refresh.
+  after the wait still needs that refresh. Hydration/framework pages (framework
+  markers, module or dynamic scripts) get a bounded DOM-identity stability wait
+  before the first `open`/`reload` snapshot; hydration that finishes after the
+  wait can still replace nodes and invalidate refs, in which case stale refs
+  fail explicitly and `outline` refreshes them. An `auto`-mode HTTP shell waits
+  for live visible text to differ from the HTTP shell before it is reported as
+  unresolved; pending tracked network activity extends the wait beyond
+  `renderSettleMs` up to `browserTimeoutMs`, while a page that needs longer
+  than that (or whose network activity finishes without rendering content) can
+  still be reported as unresolved.
 - **The destination check is done before transport and on each browser/HTTP
   hop; it does not pin the DNS answer used by the transport against a later
   DNS rebind.** For strict SSRF isolation combine this policy with network

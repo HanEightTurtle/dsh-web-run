@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     const DICTS = {
       en: {
         title: 'Web run',
-        intro: 'Token-efficient web_run tool: static HTTP documents support open/outline/find/read_range/close; live patchright browser pages add click/type/press/scroll/back/forward/reload. Configure the browser backend here.',
+        intro: 'Token-efficient web_run tool: static HTTP documents support open/outline/find/read_range/close; live patchright browser pages add click/type/select/press/scroll/back/forward/reload. Configure the browser backend here.',
         groupBasic: 'Browser',
         groupAdvanced: 'Advanced options',
         field_browserSource: 'Browser source',
@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
         field_documentTtlMs: 'Document idle expiry (ms)',
         field_actionSettleMs: 'Action settle wait (ms)',
         field_renderSettleMs: 'Async render settle wait (ms)',
-        hint_renderSettleMs: 'Maximum wait for a shell-like live page to finish asynchronous rendering, or for request/navigation activity triggered by an action to go quiet, before snapshotting. 0 disables these conditional waits.',
+        hint_renderSettleMs: 'Wait for a shell-like live page to finish asynchronous rendering, for hydration DOM nodes to stabilize before an open/reload snapshot, or for request/navigation activity triggered by an action to go quiet, before snapshotting. An auto-mode shell fallback may extend the wait while request activity is pending, up to browserTimeoutMs. 0 disables these conditional waits.',
         field_maxOutlineItems: 'Max outline headings',
         field_maxControls: 'Max browser controls',
         field_maxLinks: 'Max HTTP links',
@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
       },
       zh: {
         title: '网页运行',
-        intro: '节省 token 的 web_run 工具：HTTP 静态文档支持 open/outline/find/read_range/close；浏览器活页面另外支持 click/type/press/scroll/back/forward/reload。可在此配置浏览器后端。',
+        intro: '节省 token 的 web_run 工具：HTTP 静态文档支持 open/outline/find/read_range/close；浏览器活页面另外支持 click/type/select/press/scroll/back/forward/reload。可在此配置浏览器后端。',
         groupBasic: '浏览器',
         groupAdvanced: '高级选项',
         field_browserSource: '浏览器来源',
@@ -174,7 +174,7 @@ window.__ModuleLoader__.load({
         field_documentTtlMs: '文档空闲过期时间（毫秒）',
         field_actionSettleMs: '交互后等待时间（毫秒）',
         field_renderSettleMs: '异步渲染等待时间（毫秒）',
-        hint_renderSettleMs: '浏览器页面仍像未完成的 JavaScript 壳时等待异步渲染，或动作触发请求/导航后等待网络与页面活动安静的最长时间；设为 0 关闭这些条件等待。',
+        hint_renderSettleMs: '浏览器页面仍像未完成的 JavaScript 壳时等待异步渲染、打开/刷新首次快照前等待 hydration DOM 节点稳定，或动作触发请求/导航后等待网络与页面活动安静的时间；auto 模式 shell 回退在请求活动仍挂起时可将等待延长到 browserTimeoutMs；设为 0 关闭这些条件等待。',
         field_maxOutlineItems: '大纲标题上限',
         field_maxControls: '浏览器控件上限',
         field_maxLinks: 'HTTP 链接上限',
