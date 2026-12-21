@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createContext, runInContext } from 'node:vm'
 import domino from '@mixmark-io/domino'
 import {
   classifyContentType,
@@ -20,7 +21,7 @@ import {
   looksLikeShell,
   visibleTextLength,
 } from '../lib/classify.js'
-import { analyzeContent, extractControlsInPage, findLabelTargetInPage, parseHtmlDocument } from '../lib/document.js'
+import { analyzeContent, extractControlsInPage, findLabelTargetInPage, parseHtmlDocument, snapshotControls } from '../lib/document.js'
 
 const headers = (entries = {}) => ({ get: (name) => entries[name.toLowerCase()] ?? null })
 
@@ -363,6 +364,52 @@ test('analyzeContent ignores headings inside fenced code blocks', () => {
   assert.deepEqual(headings.map(h => [h.level, h.text, h.line]), [[1, 'Real', 1], [2, 'Second', 11]])
 })
 
+test('reference tables keep one searchable row per example, not a blob of HTML', () => {
+  const parsed = parseHtmlDocument(`<title>Markup</title><table class="reference">
+    <caption>Examples</caption><thead><tr><th>Type</th><th align="center">Or</th><th>Result</th></tr></thead>
+    <tbody><tr><td># Heading 1</td><td>Heading 1<br>===</td><td><h1>Heading 1</h1></td></tr>
+    <tr><td>## Heading 2</td><td>Heading 2<br>---</td><td><h2>Heading 2</h2></td></tr>
+    <tr><td><code>x||y</code></td><td></td><td><ul><li>One</li><li>Two</li></ul></td></tr>
+    <tr><td><a href="/help?token=KEY">Guide</a></td><td>&nbsp;</td><td><img alt="Cat" src="cat.png?token=KEY"></td></tr>
+    <tr hidden><td>Invisible</td></tr></tbody><tfoot style="display:none"><tr><td>Secret</td></tr></tfoot></table>`,
+  'https://fixture.invalid/')
+  assert.deepEqual(parsed.lines.slice(0, 4), ['Examples', '', '|Type|Or|Result|', '|---|:---:|---|'])
+  assert.equal(parsed.lines.length, 8)
+  assert.equal(parsed.lines.filter(line => /Heading/.test(line)).length, 2)
+  assert.match(parsed.lines[4], /Heading 1<br>.*\|# Heading 1\|$/)
+  assert.match(parsed.lines[5], /Heading 2<br>.*\|## Heading 2\|$/)
+  assert.ok(parsed.lines[6].startsWith('|`x\\|\\|y`||'))
+  assert.match(parsed.lines[6], /One<br>.*Two/)
+  assert.equal(parsed.lines[7], '|[Guide](/help?token=[redacted])||![Cat](cat.png?token=[redacted])|')
+  assert.doesNotMatch(parsed.markdown, /KEY|Invisible|Secret|<table|<td|joplin/)
+  assert.deepEqual(parsed.headings, [])
+  assert.deepEqual(parsed.links, [{ text: 'Guide', href: 'https://fixture.invalid/help?token=[redacted]' }])
+})
+
+test('merged cells retain spans without expanding them or turning example text into columns', () => {
+  const { markdown, lines } = parseHtmlDocument(`<table class="layout"><tbody>
+    <tr><th rowspan="2">Group</th><td>One</td></tr><tr><td>Two</td></tr>
+    <tr><td style="color:blue" colspan="2">A &lt;/td&gt;&lt;td&gt;B</td></tr>
+    <tr><td colspan="10000">End</td></tr></tbody></table>`, 'https://fixture.invalid/')
+  assert.equal(lines.length, 6)
+  assert.equal(lines[1], '<tr><th rowspan="2">Group</th><td>One</td></tr>')
+  assert.equal(lines[2], '<tr><td>Two</td></tr>')
+  assert.equal(lines[3], '<tr><td colspan="2">A &lt;/td>&lt;td>B</td></tr>')
+  assert.equal(lines[4], '<tr><td colspan="10000">End</td></tr>')
+  assert.doesNotMatch(markdown, /style|layout|joplin/)
+})
+
+test('nested tables, layout wrappers and multiline code keep content once and on the right lines', () => {
+  const { markdown, headings } = parseHtmlDocument(`<table><tr><td><h2>Page</h2>
+    <table><tr><td>Left<table><tr><td>Inner</td><td>42</td></tr></table></td>
+    <td><pre><code class="language-py">if ready:\n    go()\n# comment</code></pre></td></tr></table>
+    </td></tr></table>`, 'https://fixture.invalid/')
+  assert.equal(markdown.match(/Inner/g).length, 1)
+  assert.match(markdown, /Left[\s\S]*\|Inner\|42\|/)
+  assert.ok(markdown.includes('\n```py\nif ready:\n    go()\n# comment\n```\n'))
+  assert.deepEqual(headings.map(h => h.text), ['Page'])
+})
+
 test('parseHtmlDocument resolves links against <base> and skips hidden links', () => {
   const parsed = parseHtmlDocument(
     '<base href="/manual/"><a href="help">Help</a><a hidden href="/no">Hidden</a><a style="display:none" href="/no2">Gone</a>',
@@ -446,6 +493,14 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
 
     const disabled = findLabelTargetInPage({ label: 'Go', action: 'click' })
     assert.deepEqual(disabled, { found: false, reason: 'disabled' })
+    const partial = make('button', {}, { innerText: 'Go to checkout' })
+    elements.unshift(partial)
+    assert.deepEqual(findLabelTargetInPage({ label: 'Go', action: 'click' }), { found: false, reason: 'disabled' })
+    assert.equal(partial.getAttribute('data-dsh-web-run-label-target'), null)
+    const enabled = make('button', {}, { innerText: 'Go' })
+    elements.push(enabled)
+    assert.equal(findLabelTargetInPage({ label: 'Go', action: 'click' }).found, true)
+    assert.equal(enabled.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(findLabelTargetInPage({ label: 'Missing', action: 'click' }).found, false)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
@@ -638,6 +693,42 @@ test('extractControlsInPage marks truncated control extraction at maxControls', 
     if (previousRefs === undefined) delete globalThis.__dshWebRunControlRefs
     else globalThis.__dshWebRunControlRefs = previousRefs
   }
+})
+
+test('snapshotControls pages by visible position and preserves off-window refs without trusting clones', async () => {
+  const document = domino.createDocument('<button>One</button><input type="hidden"><button>Two</button>'
+    + '<button style="display:none">Hidden</button><input aria-label="Delivery instructions"><input type="hidden">')
+  const first = document.querySelector('button')
+  Object.defineProperty(document, 'activeElement', { value: first, configurable: true })
+  const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
+  const calls = []
+  const page = {
+    evaluate(fn, arg) {
+      calls.push(arg)
+      return runInContext(`(${fn})`, realm)(arg)
+    },
+  }
+  const initial = await snapshotControls(page, 2)
+  assert.deepEqual(Array.from(initial.controls, c => c.label), ['One', 'Two'])
+  assert.equal(initial.truncated, true)
+  const next = await snapshotControls(page, 2, 2)
+  assert.deepEqual(calls, [2, { maxControls: 2, offset: 2 }])
+  assert.deepEqual(Array.from(next.controls, c => c.label), ['Delivery instructions'])
+  assert.equal(next.truncated, false)
+  assert.equal(next.focus.ref, initial.controls[0].ref)
+  const marker = 'data-dsh-web-run-ref'
+  assert.equal(first.getAttribute(marker), String(initial.controls[0].ref))
+  const later = document.querySelector('[aria-label]')
+  const clone = first.cloneNode(true)
+  document.body.appendChild(clone)
+  const back = await snapshotControls(page, 2)
+  assert.equal(back.controls[0].ref, initial.controls[0].ref)
+  assert.equal(later.getAttribute(marker), String(next.controls[0].ref))
+  assert.equal(clone.hasAttribute(marker), false)
+  const last = await snapshotControls(page, 2, 3)
+  assert.notEqual(last.controls[0].ref, initial.controls[0].ref)
+  assert.equal(last.truncated, false)
+  assert.equal((await snapshotControls(page, 2, 4)).controls.length, 0)
 })
 
 test('extractControlsInPage keeps stable non-reused refs and reports select labels, selection and focus', () => {

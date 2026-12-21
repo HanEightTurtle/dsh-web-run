@@ -4,97 +4,58 @@
 
 | File | Role |
 | --- | --- |
-| `index.js` | Plugin exports, config schema (`Config`), defaults, `apply`, DSH 0.3 host declaration, per-agent `web_fetch` restriction and prompt-section shadows |
-| `lib/web-run.js` | `web_run` tool registration/dispatch, document store, per-document bounds, action coordination |
-| `lib/document.js` | Stored document model, Markdown conversion, headers/links/preview/read ranges, change snapshots |
-| `lib/http-tier.js` | HTTP tier request, redirects, proxy policy, preprocessing and caps |
-| `lib/browser.js` | Browser tier launch/connect, ordinary/shared contexts, routing, snapshots, live actions and refs |
-| `lib/classify.js` | Challenge/JS-shell escalation evidence and visible-text helpers |
-| `lib/policy.js` | URL/destination/IP validation, media source detection, redaction helpers |
-| `lib/fetch-utils.js` | Shared fetch/redirect/proxy-policy utilities |
-| `lib/proxy-bridge.js`, `lib/proxy-test.js` | Loopback policy bridge and Host-side probe/test browser logic |
-| `lib/settings-rpc.js`, `client.js` | Settings RPC (`/web-run-rpc`) and page |
-| `scripts/check-manifest.mjs` | Release checks |
-| `test/` | Offline tests and opt-in real-browser smoke |
+| `index.js` | Plugin exports, `Config`, tool schema, registration and DSH integration |
+| `lib/web-run.js` | Dispatch, document store, formatted results and cursors, live snapshots and action coordination |
+| `lib/document.js` | Markdown conversion, line/heading model, DOM controls, target resolution and focus |
+| `lib/http-tier.js`, `lib/fetch-utils.js` | HTTP transport, redirects, response limits and error classification |
+| `lib/browser.js` | Browser connection, `openLive`, routing, leases and cleanup |
+| `lib/classify.js`, `lib/policy.js` | Shell/challenge evidence, destinations, media, redaction, HTML preprocessing |
+| `lib/proxy-bridge.js`, `lib/proxy-test.js` | Loopback proxy routing and Host-side proxy checks |
+| `lib/settings-rpc.js`, `client.js` | Connection RPC and settings UI |
+| `scripts/check-manifest.mjs` | Version, distribution, locale and icon checks |
 
 ## Invariants
 
-- `web_run` never implements search; `web_search` stays official and enabled. The official `web_fetch` tool is disabled at bundle level and hidden per agent; unloading the plugin restores it. `web_run` declares `host: 'independent'` and keeps its model-facing rules in its description and parameter descriptions (no `ToolDefinition.guidance`). As soon as an agent is known (including agents already live at plugin load/reload), its scope gets an unconditional `restrict({ deny: ['web_fetch'] })` plus `systemPrompt.section` shadows for `tool:web_fetch` and `tool:web_search`; the deny survives later tools and preset switches, so no `tools/change` listener is registered. Shadow visibility checks the resolved tool first and falls back to the selected PTC root's effective bindings when `ctx.tools.get()` exposes only `run_code`; when an execution-host wrapper exposes only `get`/`getAll`, it also reads the base root selection. Unloading or agent disposal releases every restriction and section.
-- Static HTTP documents only support `open`/`outline`/`find`/`read_range`/`close`; interactive actions on them fail with an error telling the model to reopen with `mode: "browser"`, never pretending to click.
-- `mode: "auto"` escalates on the same classification evidence as the HTTP tier; transport failures that are not DNS/refused/certificate may escalate, while DNS/refused/certificate/unsupported media/charset/cap errors return the original error with short diagnostic; raw details stay in `cause` and debug logs. After shell escalation the browser settles against the HTTP shell's visible-text baseline with the same shell predicate, starting at `renderSettleMs` and extending while tracked request activity is pending up to `browserTimeoutMs`/deadline, before the unresolved-shell error is raised. Render-pending hints are derived from the actual snapshot (and whether it changed since the settle read), so late-arriving content is not flagged. Opening an HTTP document with 0 lines and an explicit `lineno` reports the empty-document/JavaScript-rendering hint instead of a bare line-bounds error.
-- `response_length` scales budgets per call without exceeding configured ceilings; `open`, outline, find, read_range, snapshot and action deltas all stay bounded; a cut `read_range` line/range gives continuation info or an actionable error.
-- Both tiers strip non-content HTML and cap source HTML at `maxHtmlChars` before conversion; `maxBodyChars` then caps the stored Markdown/text document. HTML→Markdown conversion preserves line breaks in `<pre>`/`<code>` blocks across block/line-class wrappers and `<br>`. Truncated documents record which limit applied and name the configured limit to raise (noting browser snapshots share `maxHtmlChars`); `read_range` distinguishes an explicit end beyond the document from a truncated range.
-- `find` matches literal patterns against both stored Markdown and its unescaped visible text, mapping matches back to stored line numbers/snippets so Markdown escapes do not hide visible wording.
-- Browser `open` and live action snapshots run a conditional, cancellable wait (`renderSettleMs`, capped by `browserTimeoutMs`) only when a page has explicit shell evidence (app mount marker, empty mount point, dynamic/module script or framework markup) and short visible text; short pages with rendered content or only classic scripts are not flagged. Browser `open` and `reload` of pages with hydration evidence (framework markers, module or dynamic scripts) poll a cheap DOM node-identity signature until two consecutive polls are stable (bounded by `renderSettleMs`/deadline) before the first snapshot. Browser sessions track document/fetch/xhr/script requests and main-frame navigations so an action waits for triggered activity to go quiet before snapshotting (no fixed delay for inactive actions), and a snapshot that remains shell-like carries a refresh hint suggesting `outline`.
-- Challenge evidence separates strong/raw markers and headers from weak phrases matched against visible text only; browser challenge errors and debug logs include the matched static evidence marker, so inline scripts mentioning "captcha" do not create false positives.
-- Sensitive query-parameter values (e.g. `password`, `token`, `secret`, compound names) are redacted in displayed URLs and Markdown link/image targets, including targets in native `text/markdown` documents before the document model is built; page content is marked as untrusted external data.
-- Both tiers enforce destination policy: loopback, private, link-local and shared/CGNAT ranges blocked unless `allowPrivateAddresses`; redirect hops checked up to five; fake-IP `198.18.0.0/15` allowed; browser subresources/redirects/WebSockets validated where routing is available; service workers blocked in plugin-owned contexts; popups closed.
-- The request deadline signal reaches every destination check (initial, HTTP-tier revalidation and redirect hops); cancellation while a live action or `outline` waits for a render slot or document lock leaves the existing browser page open, while cancellation after page work starts closes the session conservatively.
-- Ordinary browser pages: local launch uses one persistent profile (`userDataDir` or per-user data directory) with `chromium.launchPersistentContext`; endpoint reuses existing default context or creates one shared context for that connection; each document gets its own page/tab and closes only that page. `isolated: true` gives a fresh anonymous context per document (local launch uses `chromium.launch`, ignores `userDataDir`); explicit proxy applies to static HTTP and isolated contexts, and is ignored for ordinary browser pages (settings disables field with explanation).
-- Plugin-owned contexts use context-level HTTP routing, block service workers, cancel downloads, close popups; external endpoint default context uses page-scoped routes (best-effort, cannot intercept popup first requests or stop a redirect before dispatch; WebSocket route may conflict with another client).
-- Local launch defaults: headless, `chromiumSandbox: false`, empty User-Agent, `--disable-blink-features=AutomationControlled` always kept through arg merging; `acceptDownloads: false`; local browsers route HTTP/CONNECT/Upgrade through the loopback bridge; proxy credentials are added only by the bridge and never exposed to the browser context; explicit SOCKS proxies rejected.
-- Navigation timeout returns rendered page only when a final main-frame HTTP response arrived, URL is not `about:blank`, and the document is more than a loading/empty shell; response status is preserved. Snapshot retried/rejected when URL/document-generation/navigation sequence changes mid-read.
-- Live page refs are per-document stable element ids scoped to a generation token; existing controls keep their ref, removed refs are never reused, and stale refs fail instead of targeting newer controls. Same-URL actions return bounded heading/control delta, plus a content-change notice when the stored body changed and a `Focus:` line when a click/type/select/press moves focus (or "unchanged" keeping refs valid); DOM rebuilds pair unmatched identical controls by rendered state to avoid add/remove churn; same-URL reload returns full snapshot; duplicate headings paired by occurrence. `scroll` uses explicit instant scrolling; `top`/`bottom` preserve horizontal position; `bottom` uses max(html/body scrollHeight) with client viewport height (excludes scrollbars); position is re-read after settling; output includes position/bounds/edge state plus a no-scroll-range note for the requested axis. `select` chooses an option by label/value through an option-index lookup, reports `selected` option text on select controls, rejects missing options with available options listed, and rejects disabled options/optgroups before calling selectOption. Disabled targets and non-editable `type` targets fail fast before the action timeout; untargeted `type` requires an editable focused element (focused editability read in-page; fake drivers without a result keep the old path). Control labels for selects exclude embedded option/control text; control extraction truncation at `maxControls` is surfaced as a controls-list note.
-- Documents are bounded per agent/session by count (`maxDocuments`) and TTL (`documentTtlMs`, active timer sweep), live pages globally by `maxLiveSessions`; concurrency bounded by `maxBrowserConcurrency` (FIFO); idle browser/profile/bridge closed after `browserIdleTimeoutMs`; agent disposal closes its documents/pages; plugin unload closes owned resources but leaves external default context and its pages. Document IDs carry a runtime-unique prefix so reloads never reuse old `doc_id`s.
-- Classifier/settings RPC require owner admission (`connection.rpc.handle` authenticates the channel and the handler checks the owner Peer); only explicit save writes profile through `configEditor` and restarts plugin; settings source/target share one draft.
+- Registration and unregistration must be symmetric, including scopes already alive at plugin load. Check native and PTC visibility, including execution-host wrappers. See [plugin and DSH boundary](../architecture.md#plugin-and-dsh-boundary).
+- `open` validates the initial destination for its tier. HTTP sends validate each new redirect target once; standalone HTTP use still validates the first hop. See [destination policy](../architecture.md#destination-policy).
+- `open` and `find` share literal search; snippets come from the stored Markdown even for unescaped matches. A preview position is a presentation choice, not a precondition for keeping the document. See [actions and results](../modules/actions-and-results.md).
+- HTML tables use the existing Turndown pass, not a conversion of each cell's HTML. Keep direct children only: Domino's `rows` and `cells` include descendants of nested tables. Avoid `outerHTML` fallbacks, which can expose hidden content and make every row share one line. Preserve literal pipes, line breaks, links, spans and fenced code.
+- Functions sent to `page.evaluate` or `locator.evaluate` must run without a module closure. A mock returning values by callback name alone cannot verify this. Test the serialized callback as well as the calling workflow.
+- A live snapshot must describe one document generation. Validate navigation and page markers before publication, keep refs on other outline pages and never transfer a ref to a replacement node. A queued cancellation does not close an untouched page. Automatic reclamation skips in-progress operations. See [lifecycle](../architecture.md#document-and-browser-lifecycle).
+- Settings RPC uses the owner-checked Connection channel. Only explicit saves call `configEditor`; merge changed fields into the current row without literalizing untouched raw `!!js` expressions.
 
 ## Tests
 
-`npm run check` runs syntax checks plus the manifest/locale/icon checker.
-`npm test` runs policy, local HTTP, settings and fake-driver suites covering
-destination blocking and fail-closed DNS, response limits, redirects and
-per-hop proxy resolution, shell/challenge detection, cancellation/timeouts,
-live-session reservations and cleanup, active document TTL expiry, proxy bridge
-routing and credential isolation, TLS defaults, navigation timeout retention,
-browser lifecycle, live page interactions (including scroll, outline refresh,
-challenge detection, label-target matching, diagnostic redaction,
-displayed-URL/password-label redaction, associated control labels and
-`aria-labelledby` matching, snapshot retry/coherence across client-side
-navigation, delta action output with duplicate headings, reordered identical
-controls, DOM-rebuilt control pairing, stable non-reused refs, select option
-label/value selection, disabled option/optgroup fast failure and selected-text
-reporting, disabled-label fast failure, non-editable target/focus fast failure,
-maxControls truncation note, focus-change output,
-auto shell baseline wait across slow classic-script rendering (and bounded
-unresolved-shell failure), pending-activity extension beyond renderSettleMs,
-snapshot-consistent render-pending hints, updated ref-hint wording, empty HTTP document
-anchor hint,
-same-size content-change notices and
-bounded change lists, `find` matching unescaped Markdown text, preformatted
-code line preservation, instant scroll position output with no-scroll-range
-note, max(html/body) bottom with scrollbar-reduced client viewport and
-top-preserves-x semantics, hydration-stability waiting before first snapshot,
-challenge script false-positive coverage and marker diagnostics,
-`response_length` budget scaling and
-small-ceiling handling, `open` line-anchored preview with pre-commit
-validation, rejected-refresh non-commit and ref invalidation, non-content HTML
-stripping with raw-text/RCDATA/template semantics, native Markdown target
-redaction, capacity-error diagnostics,
-long-line and exact character-budget continuation, document store bounds,
-HTTP-vs-browser mode rules, request deadline coverage of HTTP/redirect DNS
-checks, shared HTTP/browser `maxHtmlChars` conversion cap and truncation
-notices, document-end `read_range` messaging, conditional asynchronous render
-settling with refresh hints, post-action activity settling for delayed route
-changes, short rendered pages and classic-script static pages not flagged as
-shells, queued-cancellation page preservation, runtime-prefixed `doc_id`
-freshness, settings load/save with merged concurrent responses, dynamic
-`web_fetch` hiding (including the DSH 0.3 host declaration, schema-described
-rules, per-agent early deny and prompt-section shadows including the
-execution-host wrapper, and existing-agent installation on load/reload, plus
-the Connection-RPC-only settings route),
-ordinary persistent local profiles and `userDataDir`, normal endpoint default
-context reuse, isolated-context opt-in, endpoint override rejection, ordinary
-browser proxy ignore vs isolated proxy application, per-request proxy
-compatibility checks, WebSocket route-conflict handling, cancellation and
-dispose lease cleanup, listener cleanup, `noDefaults` CDP connections, probe
-isolation and temporary profiles, settings field preservation, and tool
-registration. Real Chromium coverage remains an opt-in smoke test
-(`BROWSER_TEST_ENDPOINT`).
+- `npm run check`: syntax and manifest checks.
+- `npm test`: `test/run.mjs` stages sources in a disposable copy and links DSH peers there. `test/policy.test.js` covers parsing, classification, destination checks and DOM helpers. `test/web-run.test.mjs` covers document operations, result windows, DSH integration and live action flows. `test/browser.test.mjs` exercises connection, routing, cancellation, concurrency and resource ownership through the live path. `test/settings.test.mjs` covers RPC, validation and settings persistence.
+- `BROWSER_TEST_ENDPOINT=http://127.0.0.1:9222 npm test` or `BROWSER_TEST_ENDPOINT=ws://127.0.0.1:3000/chromium/playwright npm test` adds the real-browser tests in `test/manual-smoke.mjs`. Without an endpoint they are skipped.
+- `npm run benchmark`: requires an installed DSH with `dsh-tool-web` and `dsh-token-meter` (set `DSH_INSTALL_DIR` if needed). No external requests or model calls. `test/benchmark.mjs` feeds identical short, sectioned and link-heavy HTML to the official `formatFetchOutput` and the plugin. It verifies requested evidence and a single HTTP fetch, then estimates the call and result messages for each task. `open` with a known `pattern` is reported separately from discovery via `open` then `find`. Full reads use `long` windows after the preview. The tool definition estimate uses the projected schema and is reported separately; these figures exclude system prompts, context replay and provider billing effects.
 
-Set `BROWSER_TEST_ENDPOINT` to include the real-browser smoke test, for
-example
-`BROWSER_TEST_ENDPOINT=http://127.0.0.1:9222 npm test` or
-`BROWSER_TEST_ENDPOINT=ws://127.0.0.1:3000/chromium/playwright npm test`. The
-smoke test checks SPA escalation, live controls, clicking a real page, and
-proxying a browser script through a local fixture proxy. With no endpoint set,
-the suite reports this test as skipped.
+### Browser benchmark
+
+`test/browser-sample.mjs` uses the same records as `records/lookup` (12 rows with 24 action links). The default driver executes the plugin's serialized callbacks against a local Domino document. `BROWSER_TEST_ENDPOINT=http://127.0.0.1:9222 npm run benchmark` runs the browser flows against an actual endpoint instead, serving the fixture temporarily on a reachable local interface. No model calls are made.
+
+Each flow starts with a new document. The lookup must include the price and column names. Interaction uses the Edit ref associated with `item-4` and checks the resulting heading, not just click success. The per-step totals exclude cleanup. Example offline estimates for DSH `0.3.0-rc.3`:
+
+| Browser flow | Open | Outline | Click | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Lookup by pattern | 115 | — | — | 115 |
+| Open for interaction → click | 217 | — | 117 | 334 |
+| Lookup → outline → click | 115 | 162 | 117 | 394 |
+
+Only the read-only lookup has a direct static equivalent: `web_fetch` costs about 220 tokens and HTTP `web_run` about 101. Compare interactive sequences with the same actions, not with a fetch that cannot click.
+
+### Table benchmark
+
+The two 100-row references differ only in the first row: `rich` wraps a link in a list and adds a second list item. `lookup` passes the key in row 97, not the expected value. Checks require the column names, the key, the default and its guide on the correct row. `full` verifies every row. A single list previously forced the entire table into one HTML line.
+
+Example estimates with DSH `0.3.0-rc.3` (call + result tokens, not billing figures or test thresholds):
+
+| Task | `web_fetch` | `web_run` | `web_run` calls |
+| --- | ---: | ---: | ---: |
+| `lookup/plain` | 1363 | 103 | 1 |
+| `lookup/rich` | 3569 | 103 | 1 |
+| `full/plain` | 1363 | 1296 | 2 |
+| `full/rich` | 3569 | 1301 | 2 |
+
+These savings depend on markup and task. For example, reading the entire 300-section article still costs about 4% more than one `web_fetch`.

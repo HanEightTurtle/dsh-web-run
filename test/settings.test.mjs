@@ -336,7 +336,7 @@ test('settings keep source fields when switching and reject invalid endpoints or
     () => validateConfig({ ...Config({}), autoTarget: 'invalid' }),
     /autoTarget must be one of local, endpoint/,
   )
-  assert.throws(() => Config({ browserEndpoint: 'ws://' }) && validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
+  assert.doesNotThrow(() => validateConfig(Config({ browserSource: 'local', browserEndpoint: 'ws://' })))
   assert.throws(() => validateConfig(Config({ browserEndpoint: 'ws://' })), /valid endpoint URL/)
   assert.throws(() => validateConfig(Config({ launchOptions: { timeout: -1 } })), /launchOptions.timeout/)
   assert.throws(() => validateConfig({ ...Config({}), isolated: 'yes' }), /isolated must be a boolean/)
@@ -367,7 +367,7 @@ test('settings save keeps the other source fields when browserSource changes', a
           documentPath: 'profile-patch',
           edit: async (_entry, change) => {
             written = change(
-              { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
+              written ?? { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
               { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
             )
           },
@@ -386,6 +386,12 @@ test('settings save keeps the other source fields when browserSource changes', a
   assert.equal(saved.value.config.chromeExecutablePath, '/usr/bin/chromium')
   assert.equal(written.browserEndpoint, endpoint)
   assert.equal(written.chromeExecutablePath, '/usr/bin/chromium')
+  const automatic = await handler('save', { config: { browserSource: 'auto' }, changes: ['browserSource'] }, undefined, owner)
+  assert.equal(automatic.ok, true)
+  assert.equal(automatic.value.config.browserSource, 'auto')
+  assert.equal(automatic.value.config.autoTarget, 'endpoint')
+  assert.equal(written.browserEndpoint, endpoint)
+  assert.equal(written.autoTarget, 'endpoint')
 })
 
 test('settings save preserves stored isolated and userDataDir fields across switches', async () => {

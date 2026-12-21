@@ -254,6 +254,13 @@ const baseConfig = Config({})
 
 const ctx = { get: () => undefined, logger: { debug: () => {}, warn: () => {}, info: () => {} } }
 
+/** Exercise the same open and close path as a short-lived web_run document. */
+async function openAndClose(tier, url = 'https://example.test/', signal = AbortSignal.timeout(5000)) {
+  const opened = await tier.openLive(url, { signal })
+  if (opened.ok) await opened.session.close()
+  return opened
+}
+
 test('playwrightProxy splits credentials out of the URL and carries bypass', () => {
   assert.deepEqual(playwrightProxy('http://proxy.local:8080'), { server: 'http://proxy.local:8080' })
   assert.deepEqual(playwrightProxy('http://proxy.local:8080', 'localhost,internal.example'), {
@@ -522,7 +529,7 @@ test('an endpoint config connects with playwright chromium.connect and passes co
   }), {
     driver: async () => fake.module,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   assert.equal(fake.record.connected.length, 0)
   assert.equal(fake.record.connectCalls.length, 1)
@@ -557,6 +564,38 @@ test('openLive keeps the latest main-frame response when a post-load navigation 
   await tier.dispose()
 })
 
+test('openLive retains usable timeout responses but releases failed navigations', async t => {
+  for (const [options, failure] of [
+    [{ gotoTimeout: true }],
+    [{ gotoTimeout: true, timeoutResponses: [] }, /Timeout/],
+    [{ gotoTimeout: true, status: 302, headers: { location: '/next' } }, /Timeout/],
+    [{ gotoTimeout: true, pageUrl: 'about:blank' }, /Timeout/],
+    [{ failGoto: true }, /ERR_NAME_NOT_RESOLVED/],
+    [{ nullResponse: true }, /no HTTP response/],
+    [{ html: '' }, /empty document/],
+  ]) {
+    const fake = fakeDriver(options)
+    const tier = new BrowserTier(ctx, Config({ browserEndpoint: 'http://browser.local:3000' }), {
+      driver: async () => fake.module,
+    })
+    t.after(() => tier.dispose())
+    const result = await openAndClose(tier)
+    if (failure) {
+      assert.equal(result.ok, false)
+      assert.match(result.reason, failure)
+    } else {
+      assert.equal(result.ok, true)
+      assert.equal(result.timedOut, true)
+      assert.equal(result.html, RENDERED)
+    }
+    assert.equal(fake.record.pageCloseCalls, 1)
+    assert.equal(tier.pendingLive, 0)
+    assert.equal(tier.liveSessions.size, 0)
+    assert.equal(tier.activeLeases.size, 0)
+    assert.equal(tier.activeRenders, 0)
+  }
+})
+
 test('browserEndpoint WebSocket paths without /devtools/ auto-use chromium.connect', async () => {
   const fake = fakeDriver()
   const tier = new BrowserTier(ctx, Config({
@@ -565,7 +604,7 @@ test('browserEndpoint WebSocket paths without /devtools/ auto-use chromium.conne
   }), {
     driver: async () => fake.module,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   assert.equal(fake.record.connected.length, 0)
   assert.equal(fake.record.connectCalls.length, 1)
@@ -580,7 +619,7 @@ test('connectMode endpoint uses chromium.connect for a configured endpoint', asy
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   assert.equal(fake.record.connectCalls.length, 1)
   assert.equal(fake.record.connected.length, 0)
   await tier.dispose()
@@ -606,8 +645,8 @@ test('default local launch opens an ordinary persistent profile with per-documen
     endpoint: async () => undefined,
     userDataDir: (config) => resolveUserDataDir(config.userDataDir, { HOME: '/home/tester' }, 'linux'),
   })
-  const first = await tier.render('https://example.test/a', { signal: AbortSignal.timeout(5000) })
-  const second = await tier.render('https://example.test/b', { signal: AbortSignal.timeout(5000) })
+  const first = await openAndClose(tier, 'https://example.test/a')
+  const second = await openAndClose(tier, 'https://example.test/b')
   assert.equal(first.ok, true)
   assert.equal(second.ok, true)
   assert.equal(fake.record.persistent.length, 1)
@@ -626,7 +665,7 @@ test('a configured userDataDir is passed to launchPersistentContext', async () =
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   assert.equal(fake.record.persistent[0].userDataDir, '/tmp/custom-profile')
   await tier.dispose()
@@ -642,7 +681,7 @@ test('isolated true restores the anonymous isolated-context path for local and e
     driver: async () => localFake.module,
     endpoint: async () => undefined,
   })
-  const localResult = await local.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const localResult = await openAndClose(local)
   assert.equal(localResult.ok, true)
   assert.equal(localFake.record.persistent.length, 0)
   assert.equal(localFake.record.launched.length, 1)
@@ -655,7 +694,7 @@ test('isolated true restores the anonymous isolated-context path for local and e
     driver: async () => endpointFake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const endpointResult = await endpoint.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const endpointResult = await openAndClose(endpoint)
   assert.equal(endpointResult.ok, true)
   assert.equal(endpointFake.record.contexts.length, 1)
   assert.equal(endpointFake.record.contexts[0].closed, true)
@@ -673,8 +712,8 @@ test('endpoint ordinary page reuses the existing default context and touches onl
   await tier.browser()
   const existing = fake.record.existingContexts[0]
   const existingPage = await existing.newPage()
-  const first = await tier.render('https://example.test/a', { signal: AbortSignal.timeout(5000) })
-  const second = await tier.render('https://example.test/b', { signal: AbortSignal.timeout(5000) })
+  const first = await openAndClose(tier, 'https://example.test/a')
+  const second = await openAndClose(tier, 'https://example.test/b')
   assert.equal(first.ok, true)
   assert.equal(second.ok, true)
   assert.equal(fake.record.contexts.length, 0, 'existing default context must be reused, not replaced')
@@ -699,7 +738,7 @@ test('endpoint ordinary page ignores configured proxy and reuses the existing de
     driver: async () => fake.module,
     endpoint: async (current) => current.browserEndpoint,
   })
-  const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(tier)
   assert.equal(outcome.ok, true)
   assert.equal(fake.record.contexts.length, 0, 'existing default context must be reused')
   assert.equal(fake.record.contexts[0], undefined)
@@ -717,7 +756,7 @@ test('endpoint ordinary page rejects context overrides that the existing context
       driver: async () => fake.module,
       endpoint: async (current) => current.browserEndpoint,
     })
-    const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+    const outcome = await openAndClose(tier)
     assert.equal(outcome.ok, false)
     assert.match(outcome.reason, pattern)
     assert.match(outcome.reason, /isolated: true/)
@@ -733,7 +772,7 @@ test('endpoint ordinary page rejects a proxy route the existing context cannot a
     endpoint: async (config) => config.browserEndpoint,
     proxyFor: () => 'http://proxy.local:8080',
   })
-  const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(tier)
   assert.equal(outcome.ok, false)
   assert.match(outcome.reason, /DSH proxy route/)
   assert.match(outcome.reason, /isolated: true/)
@@ -767,8 +806,8 @@ test('plugin-created shared endpoint context stays plugin-owned across calls', a
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const first = await tier.render('https://example.test/a', { signal: AbortSignal.timeout(5000) })
-  const second = await tier.render('https://example.test/b', { signal: AbortSignal.timeout(5000) })
+  const first = await openAndClose(tier, 'https://example.test/a')
+  const second = await openAndClose(tier, 'https://example.test/b')
   assert.equal(first.ok, true)
   assert.equal(second.ok, true)
   assert.equal(fake.record.contexts.length, 1, 'plugin-created context should be reused')
@@ -789,7 +828,7 @@ test('plugin-created shared endpoint context ignores the configured proxy unless
     driver: async () => ordinaryFake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const ordinaryResult = await ordinary.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const ordinaryResult = await openAndClose(ordinary)
   assert.equal(ordinaryResult.ok, true)
   assert.equal(ordinaryFake.record.contexts.length, 1)
   assert.notEqual(ordinaryFake.record.contexts[0].proxy?.server, 'http://proxy.local:8080')
@@ -804,7 +843,7 @@ test('plugin-created shared endpoint context ignores the configured proxy unless
     driver: async () => isolatedFake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const isolatedResult = await isolated.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const isolatedResult = await openAndClose(isolated)
   assert.equal(isolatedResult.ok, true)
   assert.equal(isolatedFake.record.contexts.length, 1)
   assert.equal(isolatedFake.record.contexts[0].proxy?.server, 'http://proxy.local:8080')
@@ -818,9 +857,9 @@ test('plugin-created shared endpoint context rejects a later incompatible proxy 
     endpoint: async (config) => config.browserEndpoint,
     proxyFor: (url) => url.hostname === 'proxied.test' ? 'http://proxy.local:8080' : undefined,
   })
-  const first = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const first = await openAndClose(tier, 'https://direct.test/')
   assert.equal(first.ok, true)
-  const second = await tier.render('https://proxied.test/', { signal: AbortSignal.timeout(5000) })
+  const second = await openAndClose(tier, 'https://proxied.test/')
   assert.equal(second.ok, false)
   assert.match(second.reason, /cannot apply the proxy route/)
   assert.match(second.reason, /isolated: true/)
@@ -851,7 +890,7 @@ test('existing endpoint default context rejects later requests and sockets needi
   assert.equal(wsConnected, false)
   assert.match(opened.session.blocked.reason, /existing default browser context cannot apply the DSH proxy route/)
   await opened.session.close()
-  const later = await tier.render('https://needs-proxy.test/', { signal: AbortSignal.timeout(5000) })
+  const later = await openAndClose(tier, 'https://needs-proxy.test/')
   assert.equal(later.ok, false)
   assert.match(later.reason, /DSH proxy route/)
   await tier.dispose()
@@ -939,7 +978,7 @@ test('cancelling while a shared page is being created closes the late page', asy
     endpoint: async (config) => config.browserEndpoint,
   })
   const controller = new AbortController()
-  const rendering = tier.render('https://direct.test/', { signal: controller.signal })
+  const rendering = openAndClose(tier, 'https://direct.test/', controller.signal)
   await entered.promise
   controller.abort()
   release.resolve()
@@ -1017,13 +1056,13 @@ test('cancelling one waiter during shared context creation leaves it for other c
     endpoint: async (config) => config.browserEndpoint,
   })
   const controller = new AbortController()
-  const first = tier.render('https://direct.test/', { signal: controller.signal })
+  const first = openAndClose(tier, 'https://direct.test/', controller.signal)
   await entered.promise
   controller.abort()
   const firstOutcome = await first
   assert.equal(firstOutcome.ok, false)
   release.resolve()
-  const second = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const second = await openAndClose(tier, 'https://direct.test/')
   assert.equal(second.ok, true)
   assert.equal(fake.record.contexts.length, 1)
   await tier.dispose()
@@ -1052,7 +1091,7 @@ test('external default context WebSocket binding conflict does not fail the page
     endpoint: async (config) => config.browserEndpoint,
     validateTarget: async (url) => new URL(url),
   })
-  const result = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier, 'https://direct.test/')
   assert.equal(result.ok, true)
   await tier.dispose()
 })
@@ -1064,7 +1103,7 @@ test('external default context other WebSocket route failures reject the page', 
     endpoint: async (config) => config.browserEndpoint,
     validateTarget: async (url) => new URL(url),
   })
-  const result = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier, 'https://direct.test/')
   assert.equal(result.ok, false)
   assert.match(result.reason, /unknown driver failure/)
   await tier.dispose()
@@ -1079,7 +1118,7 @@ test('ordinary CDP connections preserve the existing default context with noDefa
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const result = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier, 'https://direct.test/')
   assert.equal(result.ok, true)
   assert.equal(fake.record.cdpCalls[0].settings.noDefaults, true)
   await tier.dispose()
@@ -1123,7 +1162,7 @@ test('local persistent probe uses a temporary profile outside the configured dir
   assert.notEqual(dir, configured)
   assert.match(dir, /dsh-web-run-probe-/)
   assert.equal(existsSync(dir), false, 'the temporary probe profile is cleaned after the probe')
-  const later = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const later = await openAndClose(tier)
   assert.equal(later.ok, true)
   assert.equal(fake.record.persistent.length, 2)
   assert.equal(fake.record.persistent[1].userDataDir, configured)
@@ -1194,7 +1233,7 @@ test('a failed shared route installation rejects waiters and retries on a later 
   await tier.dispose()
 })
 
-test('cancelling render exits while shared newPage is still pending and then closes the late page', async () => {
+test('cancelling openLive exits while shared newPage is still pending and then closes the late page', async () => {
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
   const fake = fakeDriver({
@@ -1210,7 +1249,7 @@ test('cancelling render exits while shared newPage is still pending and then clo
     validateTarget: async (url) => new URL(url),
   })
   const controller = new AbortController()
-  const rendering = tier.render('https://direct.test/', { signal: controller.signal })
+  const rendering = openAndClose(tier, 'https://direct.test/', controller.signal)
   await entered.promise
   controller.abort()
   const outcome = await Promise.race([
@@ -1276,7 +1315,7 @@ test('endpoint disconnect during shared context creation discards the late conte
     endpoint: async (config) => config.browserEndpoint,
     validateTarget: async (url) => new URL(url),
   })
-  const rendering = tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const rendering = openAndClose(tier, 'https://direct.test/')
   await entered.promise
   const oldBrowser = fake.record.browsers[0]
   oldBrowser.emit('disconnected')
@@ -1289,7 +1328,7 @@ test('endpoint disconnect during shared context creation discards the late conte
   assert.equal(fake.record.contexts[0].closed, true)
   assert.equal(tier.endpointSharedContext, undefined)
 
-  const next = await tier.render('https://direct.test/', { signal: AbortSignal.timeout(5000) })
+  const next = await openAndClose(tier, 'https://direct.test/')
   assert.equal(next.ok, true)
   assert.equal(fake.record.contexts.length, 2)
   assert.notEqual(fake.record.contexts[1], fake.record.contexts[0])
@@ -1390,7 +1429,7 @@ test('local launch merges launchArgs and launchOptions', async () => {
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   const settings = fake.record.persistent[0].settings
   assert.equal(settings.headless, false)
@@ -1412,7 +1451,7 @@ test('local launch merges launchArgs and launchOptions', async () => {
     driver: async () => fake2.module,
     endpoint: async () => undefined,
   })
-  const result2 = await tier2.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result2 = await openAndClose(tier2)
   assert.equal(result2.ok, true)
   const settings2 = fake2.record.persistent[0].settings
   assert.equal(settings2.headless, true)
@@ -1433,7 +1472,7 @@ test('connectOptions.timeout overrides connectTimeoutMs', async () => {
   }), {
     driver: async () => fake.module,
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   assert.equal(fake.record.connectCalls[0].settings.timeout, 4321)
   await tier.dispose()
 })
@@ -1469,8 +1508,8 @@ test('a CDP endpoint is connected once and reuses one shared context across fetc
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const first = await tier.render('https://example.test/a', { signal: AbortSignal.timeout(5000) })
-  const second = await tier.render('https://example.test/b', { signal: AbortSignal.timeout(5000) })
+  const first = await openAndClose(tier, 'https://example.test/a')
+  const second = await openAndClose(tier, 'https://example.test/b')
   assert.equal(first.ok, true)
   assert.equal(second.ok, true)
   assert.deepEqual(fake.record.connected, ['http://browser.local:3000'])
@@ -1561,7 +1600,7 @@ test('an isolated local explicit proxy goes through the bridge and remote authen
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  await local.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(local)
   assert.match(fake.record.contexts[0].proxy.server, /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.equal(fake.record.contexts[0].proxy.username, undefined)
   assert.equal(fake.record.contexts[0].ignoreHTTPSErrors, false)
@@ -1579,7 +1618,7 @@ test('an isolated local explicit proxy goes through the bridge and remote authen
     driver: async () => remoteFake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  const outcome = await remote.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(remote)
   assert.equal(outcome.ok, false)
   assert.match(outcome.reason, /authenticated proxies require a local browser/)
   await remote.dispose()
@@ -1596,7 +1635,7 @@ test('a local browser under DSH proxy policy uses the loopback bridge', async ()
       return 'http://proxy.local:8080'
     },
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   const proxy = fake.record.contexts[0].proxy
   assert.match(proxy.server, /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.equal(proxy.bypass, undefined)
@@ -1614,7 +1653,7 @@ test('a remote CDP browser under DSH policy gets a context proxy with a safe byp
       endpoint: async (config) => config.browserEndpoint,
       proxyFor: () => 'http://proxy.local:8080',
     })
-    await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+    await openAndClose(tier)
     const proxy = fake.record.contexts[0].proxy
     assert.equal(proxy.server, 'http://proxy.local:8080')
     assert.match(proxy.bypass, /internal\.example/)
@@ -1636,7 +1675,7 @@ test('remote CDP keeps a proxy context when the main URL is bypassed but externa
       endpoint: async (config) => config.browserEndpoint,
       proxyFor: (url) => url.hostname === 'inside.test' ? undefined : 'http://proxy.local:8080',
     })
-    await tier.render('https://inside.test/', { signal: AbortSignal.timeout(5000) })
+    await openAndClose(tier, 'https://inside.test/')
     const proxy = fake.record.contexts[0].proxy
     assert.equal(proxy.server, 'http://proxy.local:8080')
     assert.match(proxy.bypass, /inside\.test/)
@@ -1748,7 +1787,7 @@ test('disposing while a browser connection is pending prevents a late bridge fro
     endpoint: async (config) => config.browserEndpoint,
     proxyFor: () => 'http://proxy.local:8080',
   })
-  const rendering = tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const rendering = openAndClose(tier)
   await started.promise
   const disposing = tier.dispose()
   pending.resolve()
@@ -1771,7 +1810,7 @@ test('disposing while endpoint discovery is pending does not start a browser', a
       return await pending.promise
     },
   })
-  const rendering = tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const rendering = openAndClose(tier)
   await started.promise
   const disposing = tier.dispose()
   pending.resolve('http://browser.local:3000')
@@ -1789,7 +1828,7 @@ test('browser contexts can opt into ignoring TLS errors', async () => {
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   assert.equal(fake.record.contexts[0].ignoreHTTPSErrors, true)
   await tier.dispose()
 })
@@ -1808,7 +1847,7 @@ test('a missing local browser executable is reported clearly', async () => {
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, false)
   assert.match(result.reason, /local browser executable not found/)
   assert.equal(fake.record.launched.length, 0)
@@ -1821,7 +1860,7 @@ test('local launch uses the detected executable path and defaults', async () => 
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   assert.equal(fake.record.launched.length, 0)
   assert.equal(fake.record.persistent.length, 1)
@@ -1840,7 +1879,7 @@ test('a local browser always uses the bridge when no explicit proxy is configure
     endpoint: async (config) => config.browserEndpoint,
     proxyFor: () => undefined,
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   assert.match(fake.record.contexts[0].proxy.server, /^http:\/\/127\.0\.0\.1:\d+$/)
   await tier.dispose()
 })
@@ -1892,41 +1931,37 @@ test('browser route blocks private destinations, redirects over the cap and heav
   await tier.dispose()
 })
 
-
-
-
-test('browser concurrency limit queues extra renders and releases on completion', async () => {
-  const fake = fakeDriver()
+test('browser concurrency limit queues extra opens and releases on completion', async t => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const visits = []
+  const fake = fakeDriver({
+    async beforeGoto(url) {
+      visits.push(url)
+      if (url.endsWith('/slow')) {
+        entered.resolve()
+        await release.promise
+      }
+    },
+  })
   const tier = new BrowserTier(ctx, { ...baseConfig, maxBrowserConcurrency: 1, browserEndpoint: 'http://browser.local:3000' }, {
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  let release
-  const gate = new Promise(resolve => { release = resolve })
-  const originalRender = tier.render.bind(tier)
-  let running = 0
-  let maxRunning = 0
-  tier.render = async (url, options) => {
-    running++
-    maxRunning = Math.max(maxRunning, running)
-    if (url.endsWith('/slow')) await gate
-    running--
-    return await originalRender(url, options)
-  }
-  // Bypass render's own slot acquisition by testing acquire/release directly.
-  tier.render = originalRender
-  const first = tier.acquireRenderSlot(undefined)
-  await first
-  assert.equal(tier.activeRenders, 1)
-  let secondResolved = false
-  const second = tier.acquireRenderSlot(undefined).then(() => { secondResolved = true })
+  t.after(() => tier.dispose())
+  const first = openAndClose(tier, 'https://example.test/slow')
+  await entered.promise
+  const second = openAndClose(tier, 'https://example.test/fast')
   await setImmediate()
-  assert.equal(secondResolved, false)
-  tier.releaseRenderSlot()
-  await second
-  assert.equal(secondResolved, true)
-  tier.releaseRenderSlot()
-  await tier.dispose()
+  assert.equal(tier.activeRenders, 1)
+  assert.deepEqual(visits, ['https://example.test/slow'])
+  release.resolve()
+  assert.equal((await first).ok, true)
+  assert.equal((await second).ok, true)
+  assert.deepEqual(visits, ['https://example.test/slow', 'https://example.test/fast'])
+  assert.equal(tier.activeRenders, 0)
+  assert.equal(tier.liveSessions.size, 0)
+  assert.equal(fake.record.pagesClosed, 2)
 })
 
 test('browser idle timeout closes the shared connection', async () => {
@@ -1935,7 +1970,7 @@ test('browser idle timeout closes the shared connection', async () => {
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
   })
-  await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  await openAndClose(tier)
   assert.equal(fake.record.closed, 0)
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(fake.record.closed, 1)
@@ -1955,11 +1990,11 @@ test('repeated browser connection failures open a short circuit', async () => {
     throw new Error('browser unavailable')
   }
   for (let i = 0; i < 3; i++) {
-    const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+    const outcome = await openAndClose(tier)
     assert.equal(outcome.ok, false)
   }
   assert.equal(attempts, 3)
-  const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(tier)
   assert.equal(outcome.ok, false)
   assert.match(outcome.reason, /cooling down/)
   assert.equal(attempts, 3)
@@ -1995,7 +2030,7 @@ test('bridge upstream errors are reported as target unreachable with detail', as
     endpoint: async (config) => config.browserEndpoint,
     proxyFor: () => undefined,
   })
-  const outcome = await tier.render('http://localtest.me/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(tier, 'http://localtest.me/')
   assert.equal(outcome.ok, false)
   assert.match(outcome.reason, /^target unreachable via the local proxy bridge: getaddrinfo ENOTFOUND localtest\.me$/)
   await tier.dispose()
@@ -2026,7 +2061,7 @@ test('browser errors redact endpoint tokens and URLs keep only the origin', asyn
   const tier = new BrowserTier(ctx, Config({ browserEndpoint: 'http://127.0.0.1:1234/demo/json/version?auth=TOPSECRET' }), {
     driver: async () => fake.module,
   })
-  const outcome = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const outcome = await openAndClose(tier)
   assert.equal(outcome.ok, false)
   assert.doesNotMatch(outcome.reason, /TOPSECRET/)
   assert.match(outcome.reason, /http:\/\/127\.0\.0\.1:1234/)
@@ -2039,7 +2074,7 @@ test('chromiumSandbox config is passed to local launch and can be enabled', asyn
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
-  const result = await tier.render('https://example.test/', { signal: AbortSignal.timeout(5000) })
+  const result = await openAndClose(tier)
   assert.equal(result.ok, true)
   assert.equal(fake.record.persistent[0].settings.chromiumSandbox, true)
   await tier.dispose()

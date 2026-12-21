@@ -6,20 +6,11 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { networkInterfaces } from 'node:os'
 import { test } from 'node:test'
 import { Config, WebRunRuntime } from '../index.js'
+import { fixtureHost } from './browser-sample.mjs'
 
 const endpoint = (process.env.BROWSER_TEST_ENDPOINT ?? '').trim()
-
-/** A sidecar browser needs an address it can reach outside its own loopback. */
-function fixtureHost(endpoint) {
-  const host = new URL(endpoint).hostname
-  if (['127.0.0.1', 'localhost', '[::1]'].includes(host)) return '127.0.0.1'
-  const address = Object.values(networkInterfaces()).flat().find(entry => entry?.family === 'IPv4' && !entry.internal)
-  assert.ok(address, 'no non-loopback IPv4 address for the browser to reach')
-  return address.address
-}
 
 test('real browser renders asynchronous and short synchronous pages and proxies the browser script', {
   skip: endpoint ? false : 'set BROWSER_TEST_ENDPOINT to run the real-browser smoke test',

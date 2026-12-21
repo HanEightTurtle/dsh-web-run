@@ -17,9 +17,7 @@ window.__ModuleLoader__.load({
         groupBasic: 'Browser',
         groupAdvanced: 'Advanced options',
         field_browserSource: 'Browser source',
-        hint_browserSource: 'auto follows the Auto browser target below; local forces a local launch and ignores endpoint sources; endpoint requires an endpoint. Switching source keeps the other fields so you can switch back without retyping.',
-        field_autoTarget: 'Auto browser target',
-        hint_autoTarget: 'In auto mode, endpoint connects to browserEndpoint or DSH_BROWSER_ENDPOINT and falls back to a local launch when no endpoint is set; local always launches a local browser.',
+        hint_browserSource: 'Auto uses the configured endpoint, then DSH_BROWSER_ENDPOINT, and launches locally if neither is set. Switching sources keeps your settings.',
         field_isolated: 'Use isolated anonymous context',
         hint_isolated: 'Off by default: local launches use one persistent profile and endpoints reuse the browser’s existing default context (or one shared context), so cookies and logins are shared across documents, agents and sessions while the plugin runs. Turn on for a fresh isolated context per opened document.',
         field_chromeExecutablePath: 'Local browser path',
@@ -31,8 +29,7 @@ window.__ModuleLoader__.load({
         field_browserEndpoint: 'Browser endpoint',
         hint_browserEndpoint: 'CDP URL (http://127.0.0.1:9222 or ws://host/devtools/browser/...) or Playwright browser-server URL (ws://127.0.0.1:3000/chromium/playwright).',
         field_proxy: 'Proxy',
-        hint_proxy: 'Explicit HTTP(S) proxy for HTTP fetches and isolated browser contexts (http:// or https://). SOCKS proxies are rejected. Empty follows the DSH proxy policy (HTTP_PROXY / NO_PROXY). For a local browser the plugin routes requests through its loopback bridge and only the bridge sends proxy credentials. Test checks reachability from the DSH Host process, not from the browser.',
-        hint_proxyDisabled: 'Disabled while isolated mode is off: ordinary browser pages use the persistent profile or endpoint browser’s own proxy settings and ignore this value. HTTP static fetches still use it. Turn on “Use isolated anonymous context” to apply it to browser pages.',
+        hint_proxy: 'HTTP(S) proxy for HTTP fetches and isolated browser pages. Ordinary browser pages ignore this override. Leave empty to follow DSH proxy settings. Test checks reachability from the DSH Host, not the browser.',
         testProxy: 'Test',
         testingProxy: 'Testing…',
         testBrowser: 'Test browser',
@@ -88,11 +85,9 @@ window.__ModuleLoader__.load({
         hint_connectOptions: 'Extra options passed to connect/connectOverCDP, such as headers or slowMo.',
         field_launchOptions: 'Launch options (JSON object)',
         hint_launchOptions: 'Extra options passed to local launch (chromium.launch or launchPersistentContext). A launchOptions.args array is appended to the derived args, which keep the AutomationControlled default.',
-        opt_browserSource_auto: 'auto — follow the auto target below',
+        opt_browserSource_auto: 'auto — use an endpoint if configured, otherwise launch locally',
         opt_browserSource_local: 'local — always launch a local browser',
         opt_browserSource_endpoint: 'endpoint — connect to a configured browser endpoint',
-        opt_autoTarget_local: 'local — always launch a local browser',
-        opt_autoTarget_endpoint: 'endpoint — connect to an endpoint, else launch locally',
         opt_connectMode_auto: 'auto — infer from endpoint',
         opt_connectMode_cdp: 'cdp — connectOverCDP',
         opt_connectMode_endpoint: 'playwright — chromium.connect',
@@ -122,9 +117,7 @@ window.__ModuleLoader__.load({
         groupBasic: '浏览器',
         groupAdvanced: '高级选项',
         field_browserSource: '浏览器来源',
-        hint_browserSource: 'auto：按下面的“自动目标”选择；local：强制本地启动并忽略端点来源；endpoint：必须提供端点。切换来源时会保留另一边的已填内容，切回来无需重填。',
-        field_autoTarget: '自动目标',
-        hint_autoTarget: 'auto 模式下，endpoint：有 browserEndpoint 或 DSH_BROWSER_ENDPOINT 环境变量端点时连接端点，否则回退到本地启动；local：总是本地启动浏览器。',
+        hint_browserSource: 'auto 优先使用已填的端点，其次使用 DSH_BROWSER_ENDPOINT，两者都未设置时在本地启动。切换来源会保留已填内容。',
         field_isolated: '使用隔离的匿名上下文',
         hint_isolated: '默认关闭：本地启动使用一个持久化普通配置，端点复用浏览器已有的默认上下文（或创建一个共享上下文），插件运行期间不同文档、agent 和会话共享 Cookie 与登录态。开启后每次打开文档都新建隔离上下文。',
         field_chromeExecutablePath: '本地浏览器路径',
@@ -136,8 +129,7 @@ window.__ModuleLoader__.load({
         field_browserEndpoint: '浏览器端点',
         hint_browserEndpoint: 'CDP 地址（http://127.0.0.1:9222 或 ws://host/devtools/browser/...）或 Playwright 浏览器服务地址（ws://127.0.0.1:3000/chromium/playwright）。',
         field_proxy: '代理',
-        hint_proxy: 'HTTP 抓取和隔离浏览器上下文使用的显式 HTTP(S) 代理（http:// 或 https://），不支持 SOCKS。留空则遵循 DSH 代理策略（HTTP_PROXY / NO_PROXY）。本地浏览器通过插件回环桥转发请求，只有桥在连接上游代理时发送代理认证凭据。测试按钮从 DSH Host 进程侧检测连通性，而不是从浏览器侧。',
-        hint_proxyDisabled: '关闭隔离模式时此项禁用：普通浏览器页面沿用持久化配置或端点浏览器自身的代理设置，会忽略这里的值；HTTP 静态抓取仍使用该代理。开启“使用隔离的匿名上下文”后浏览器页面才会生效。',
+        hint_proxy: 'HTTP 抓取和隔离浏览器页面使用的 HTTP(S) 代理。普通浏览器页面忽略此项。留空则遵循 DSH 代理设置。测试从 DSH Host 而非浏览器检查连通性。',
         testProxy: '测试',
         testingProxy: '测试中…',
         testBrowser: '测试浏览器',
@@ -193,11 +185,9 @@ window.__ModuleLoader__.load({
         hint_connectOptions: '传给 connect/connectOverCDP 的额外选项，例如 headers 或 slowMo。',
         field_launchOptions: '启动选项（JSON 对象）',
         hint_launchOptions: '传给本地启动（chromium.launch 或 launchPersistentContext）的额外选项；launchOptions.args 会追加到派生参数之后，并保留 AutomationControlled 默认参数。',
-        opt_browserSource_auto: 'auto — 按下面的自动目标选择',
+        opt_browserSource_auto: 'auto — 有端点时连接端点，否则本地启动',
         opt_browserSource_local: 'local — 总是本地启动浏览器',
         opt_browserSource_endpoint: 'endpoint — 连接配置的浏览器端点',
-        opt_autoTarget_local: 'local — 总是本地启动浏览器',
-        opt_autoTarget_endpoint: 'endpoint — 有端点连端点，否则本地启动',
         opt_connectMode_auto: 'auto — 按端点自动判断',
         opt_connectMode_cdp: 'cdp — connectOverCDP',
         opt_connectMode_endpoint: 'playwright — chromium.connect',
@@ -225,18 +215,12 @@ window.__ModuleLoader__.load({
 
     const BASIC_FIELDS = [
       { key: 'browserSource', type: 'select', options: ['auto', 'local', 'endpoint'] },
-      { key: 'autoTarget', type: 'select', options: ['local', 'endpoint'], when: draft => draft.browserSource === 'auto' },
       { key: 'isolated', type: 'boolean' },
-      { key: 'chromeExecutablePath', type: 'text', when: draft => effectiveBrowserSource(draft) === 'local' },
-      { key: 'userDataDir', type: 'text', when: draft => effectiveBrowserSource(draft) === 'local' && draft.isolated !== true },
-      { key: 'connectMode', type: 'select', options: ['auto', 'cdp', 'endpoint'], when: draft => effectiveBrowserSource(draft) === 'endpoint' },
-      { key: 'browserEndpoint', type: 'text', when: draft => effectiveBrowserSource(draft) === 'endpoint' },
-      {
-        key: 'proxy',
-        type: 'text',
-        disabled: draft => draft.isolated !== true,
-        disabledHint: 'hint_proxyDisabled',
-      },
+      { key: 'chromeExecutablePath', type: 'text', when: draft => draft.browserSource === 'local' },
+      { key: 'userDataDir', type: 'text', when: draft => draft.browserSource === 'local' && !draft.isolated },
+      { key: 'connectMode', type: 'select', options: ['auto', 'cdp', 'endpoint'], when: draft => draft.browserSource !== 'local' },
+      { key: 'browserEndpoint', type: 'text', when: draft => draft.browserSource !== 'local' },
+      { key: 'proxy', type: 'text' },
     ]
 
     const ADVANCED_FIELDS = [
@@ -277,11 +261,6 @@ window.__ModuleLoader__.load({
     ]
 
     const ALL_FIELDS = [...BASIC_FIELDS, ...ADVANCED_FIELDS]
-
-    function effectiveBrowserSource(draft) {
-      if (draft.browserSource === 'auto') return draft.autoTarget === 'local' ? 'local' : 'endpoint'
-      return draft.browserSource === 'local' ? 'local' : 'endpoint'
-    }
 
     const styles = {
       page: {
@@ -401,9 +380,7 @@ window.__ModuleLoader__.load({
         } else if (field.type === 'number') draft[field.key] = value === undefined ? '' : String(value)
         else draft[field.key] = value === undefined ? '' : String(value)
       }
-      const source = config?.browserSource
-      draft.browserSource = source === 'local' || source === 'endpoint' ? source : 'auto'
-      draft.autoTarget = config?.autoTarget === 'local' ? 'local' : 'endpoint'
+      if (draft.browserSource === 'auto' && config?.autoTarget === 'local') draft.browserSource = 'local'
       return draft
     }
 
@@ -444,9 +421,7 @@ window.__ModuleLoader__.load({
 
     function FieldControl({ field, value, disabled, tr, onChange, action, feedback }) {
       const label = tr('field_' + field.key)
-      const hintKey = disabled && typeof field.disabledHint === 'string'
-        ? field.disabledHint
-        : 'hint_' + field.key
+      const hintKey = 'hint_' + field.key
       const hint = tr(hintKey)
       const hintNode = hint === hintKey ? null : h('p', { style: styles.hint }, hint)
       if (field.type === 'boolean') {
@@ -513,7 +488,6 @@ window.__ModuleLoader__.load({
 
     function renderField(field, draft, disabled, t, update, proxyTest = {}, browserTest = {}) {
       if (field.when !== undefined && !field.when(draft)) return null
-      const fieldDisabled = disabled || (typeof field.disabled === 'function' && field.disabled(draft) === true)
       const isProxy = field.key === 'proxy'
       // The browser test sits on whichever target row is visible (also in auto mode).
       const browserTestField = field.key === 'chromeExecutablePath' || field.key === 'browserEndpoint'
@@ -521,15 +495,15 @@ window.__ModuleLoader__.load({
       if (isProxy) {
         action = h('button', {
           type: 'button',
-          style: buttonStyle(fieldDisabled || proxyTest.testing === true),
-          disabled: fieldDisabled || proxyTest.testing === true,
+          style: buttonStyle(disabled || proxyTest.testing === true),
+          disabled: disabled || proxyTest.testing === true,
           onClick: () => proxyTest.onTest?.(),
         }, proxyTest.testing === true ? t('testingProxy') : t('testProxy'))
       } else if (browserTestField) {
         action = h('button', {
           type: 'button',
-          style: buttonStyle(fieldDisabled || browserTest.testing === true),
-          disabled: fieldDisabled || browserTest.testing === true,
+          style: buttonStyle(disabled || browserTest.testing === true),
+          disabled: disabled || browserTest.testing === true,
           onClick: () => browserTest.onTest?.(),
         }, browserTest.testing === true ? t('testingBrowser') : t('testBrowser'))
       }
@@ -541,7 +515,7 @@ window.__ModuleLoader__.load({
         key: field.key,
         field,
         value: draft[field.key],
-        disabled: fieldDisabled,
+        disabled,
         tr: t,
         action,
         feedback,
@@ -597,11 +571,7 @@ window.__ModuleLoader__.load({
       }, [])
 
       const update = (key, value) => {
-        let next = draft === null ? null : { ...draft, [key]: value }
-        if (next !== null && key === 'browserSource' && value === 'auto'
-          && (draft.browserSource === 'local' || draft.browserSource === 'endpoint')) {
-          next = { ...next, autoTarget: draft.browserSource }
-        }
+        const next = draft === null ? null : { ...draft, [key]: value }
         draftRef.current = next
         setDraft(next)
         setNotice('')

@@ -50,9 +50,12 @@ function findInstallDir() {
 }
 
 const installDir = findInstallDir()
+const benchmark = process.argv.includes('--benchmark')
 
 /** Harness packages the plugin imports at runtime, as installed beside dsh. */
 const PEERS = ['dsh-web', 'dsh-http-proxy', 'schemastery', 'dsh-tools']
+// Benchmark the installed official renderer and meter, not local imitations.
+if (benchmark) PEERS.push('dsh-tool-web', 'dsh-token-meter')
 
 /** Copy the package sources (never node_modules) into `target`. */
 async function stage(target) {
@@ -95,7 +98,8 @@ async function stage(target) {
 const dir = await mkdtemp(join(tmpdir(), 'dsh-web-run-test-'))
 try {
   await stage(dir)
-  const args = ['--test', 'test/policy.test.js', 'test/web-run.test.mjs', 'test/browser.test.mjs', 'test/settings.test.mjs', 'test/manual-smoke.mjs']
+  const args = benchmark ? ['test/benchmark.mjs']
+    : ['--test', 'test/policy.test.js', 'test/web-run.test.mjs', 'test/browser.test.mjs', 'test/settings.test.mjs', 'test/manual-smoke.mjs']
   const child = spawn(process.execPath, args, { cwd: dir, stdio: 'inherit' })
   const code = await new Promise((resolve) => child.on('close', resolve))
   process.exitCode = code ?? 1

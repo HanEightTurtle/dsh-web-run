@@ -8,25 +8,30 @@ a live patchright-driven Chromium page:
 - `open`: load a URL. `mode: "http"` stores a static document; `mode: "browser"`
   opens a live interactive page; `mode: "auto"` uses fast impersonated HTTP and
   opens a live browser page when the HTTP result looks like a bot challenge or a
-  client-rendered JavaScript shell. Optional `lineno` anchors the preview at a
-  line in a long document.
+  client-rendered JavaScript shell. Supply `pattern` to get matching lines in
+  the first call, or `lineno` to jump to a preview. Short documents can fit
+  in one reply. HTTP headings and link lists are returned only on request.
+  Browser searches also defer the control list to `outline`; the live page
+  remains available for immediate interaction by label or selector.
 - `response_length`: `short` (default), `medium` or `long` scales the output
   budgets for one call without exceeding configured ceilings.
 - `outline`: list headings plus links (HTTP) or visible interactive controls
-  with numeric refs (browser).
+  with numeric refs (browser). Follow `outline start=…` for the next window.
 - `find` / `read_range`: search the stored document (visible wording matches
   even when Markdown escapes symbols) or read a bounded line range without
-  returning the whole page.
+  returning the whole page. Reuse `doc_id` and the suggested `start` and
+  `char_offset` to continue without another HTTP request.
 - `click`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `reload`:
   operate on a live browser page by control ref, CSS selector, or visible label.
   Control refs stay stable for a document and removed refs are never reused.
   Results report bounded content/heading/control changes and focus moves when
   the URL stays the same. Disabled targets/options and non-editable `type`
   targets fail fast instead of waiting for the action timeout; untargeted
-  `type` requires an editable focused element. When control extraction reaches
-  `maxControls`, the controls list notes that more controls may exist without
-  refs.
-- `close`: close a document and any live browser page behind it.
+  `type` requires an editable focused element. `maxControls` limits a single
+  page of controls, not which elements you can reach.
+- `close`: close a document and its live page; in isolated mode this closes that
+  document's isolated context, while an ordinary shared page closes only its
+  own page.
 
 Static HTTP documents support `open`, `outline`, `find`, `read_range`, and `close`.
 Calling `click` (or another interactive action) on a static document fails with
@@ -36,7 +41,7 @@ pretending to click.
 Displayed URLs and Markdown link/image targets redact sensitive query-parameter
 values (for example `password`, `token` and `secret`). Before HTML is converted
 and bounded, comments and non-content blocks (`script`, `style`, `noscript`,
-`template`, `svg`) are stripped so large page heads do not hide the visible
+`template`, `svg`, `iframe`) are stripped so large page heads do not hide the visible
 content; live page snapshots retry when a client-side redirect replaces the
 document mid-read. Both HTTP and browser tiers strip non-content HTML and cap
 source HTML at `maxHtmlChars` before conversion, then cap the stored Markdown at
@@ -46,36 +51,32 @@ first snapshot after open or reload, and hydration/framework pages wait a
 bounded time for DOM nodes to stabilize so early control refs survive hydration;
 an `auto`-mode shell waits for live visible text to change from the HTTP shell
 (extending past `renderSettleMs` while request activity is pending, up to
-`browserTimeoutMs`) before an unresolved-shell error is reported, and
-an empty HTTP document with an explicit `lineno` points to `browser`/`auto`
-instead of a bare line-bounds error;
-actions that trigger request/navigation activity wait for it to go quiet, while
+`browserTimeoutMs`). Unchanged text alone is not a failure if the page has
+readable content or usable controls. Actions that trigger navigation wait for
+activity to go quiet, while
 still-unrendered snapshots say to call `outline` to refresh.
 
 Browser pages open as an **ordinary page** by default: a local launch uses one
 persistent profile (`launchPersistentContext`, directory configured by
 `userDataDir` or a per-user plugin data directory), and an endpoint connection
 reuses the endpoint browser's existing default context when it has one (or
-creates one shared context for that connection). Each render/live document gets
+creates one shared context for that connection). Each live document gets
 its own tab/page and closes only that page, while cookies, local storage and
 logins persist and are shared across documents, agents and sessions for as long
 as the profile/shared context lives (a plugin-created endpoint context is not
 persisted across browser reconnects). Set `isolated: true` to restore a fresh
 anonymous context per document (for a local launch this uses `chromium.launch`
 and ignores `userDataDir`). While `isolated` is off, the explicit browser proxy
-setting is ignored for ordinary pages (the settings page disables the proxy
-field and shows the reason), so those pages keep the persistent profile or
+setting is ignored for ordinary pages, so those pages keep the persistent profile or
 endpoint browser's own proxy settings; the configured proxy still applies to
 HTTP static fetches and to browser contexts when `isolated: true`.
 
 Search is deliberately not part of `web_run`: use the official `web_search` to
 discover URLs, then `web_run` to open them. The bundle's `cordis.patch.yml`
 disables the host `web_fetch` tool (`@deepseek-ai/dsh-tool-web` `fetch: false`,
-`search: true`), and the plugin also hides an inherited `web_fetch` tool per
-agent and shadows the official `web_fetch`/`web_search` prompt guidance that
-`dsh-tool-web` would otherwise keep for a hidden fetch tool, so presets in the
-Web app lose both the tool and its guidance; unloading the plugin restores
-them.
+`search: true`). Where `web_run` is available the plugin hides inherited
+`web_fetch` and adjusts stale prompt guidance. The restrictions are scoped
+to the agent and removed on unload.
 
 Loopback, private, link-local and shared (carrier-grade NAT) destinations are
 blocked by default in both tiers, including redirects and browser subresources;
@@ -95,8 +96,7 @@ isolated contexts and persistent local launches; browser WebSocket destinations
 are validated too. A remote browser endpoint cannot use the loopback bridge and
 is best-effort for redirect/subresource routing; an endpoint's existing default
 context keeps its own proxy, User-Agent, TLS, download and service-worker
-settings. In ordinary endpoint mode the explicit `proxy` override is ignored
-(the settings page disables the proxy field and shows the reason), while
+settings. In ordinary endpoint mode the explicit `proxy` override is ignored, while
 `userAgent` or `ignoreHttpsErrors` overrides (and a DSH proxy route the existing
 context cannot apply) are rejected with a hint to set `isolated: true`. Shared
 ordinary endpoint pages inherit browser state and may
@@ -115,7 +115,7 @@ under **Advanced options**. See [docs/README.md](docs/README.md) for the documen
 
 ## Documentation
 
-Current state, architecture, module and code constraints are in [docs/README.md](docs/README.md); flow splitting, the issue bucket and the two questions are in [docs/project.md](docs/project.md#flows-and-issue-bucket). Local profile details and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`; session scripts and drafts go in the ignored `temp/<session ID or title>/`.
+Current state, architecture, module and code constraints are in [docs/README.md](docs/README.md); flow splitting, unknown-scenario handling and the two questions are in [docs/project.md](docs/project.md#flows-and-the-two-questions). Local profile details and cross-project maintenance stay in the ignored `AGENTS.md` and `.local/`; session scripts and drafts go in the ignored `temp/<session ID or title>/`.
 
 ## Requirements
 
@@ -184,16 +184,14 @@ afterwards for tag-driven releases.
 ## Configuration
 
 The basic form configures browser source (`auto`, `local`, or `endpoint`),
-an auto target (`local` or `endpoint`) when source is `auto`, whether to use an
-isolated anonymous context, the local executable path and persistent profile
+whether to use an isolated anonymous context, the local executable path and persistent profile
 directory, endpoint and connection protocol, and HTTP(S) proxy. Local launches
 default to an ordinary persistent profile so cookies and logins survive between
 calls; endpoints default to the endpoint browser's ordinary context. Enable
-`isolated` to open a fresh anonymous context per document; while `isolated` is
-off the proxy field is disabled with an explanation and is ignored for browser
-pages (HTTP static fetches still use it). Source and target fields share a
-draft, so switching between sources keeps the other source’s already-filled
-values.
+`isolated` to open a fresh anonymous context per document. The proxy remains
+editable and testable for HTTP in both modes. `auto` uses a configured endpoint,
+then `$DSH_BROWSER_ENDPOINT`, otherwise local launch. Switching sources keeps
+the other source's draft values.
 User-Agent, headless mode, Chromium sandbox, navigation
 condition, timeouts, limits, launch arguments, document/action bounds,
 destination policy and the advanced JSON fields live under **Advanced
@@ -207,7 +205,13 @@ restarts the plugin. The complete field table and defaults are in
 npm ci
 npm run check   # syntax and manifest checks
 npm test        # offline policy, HTTP, tool and fake-browser tests
+npm run benchmark  # offline web_fetch comparison using an installed DSH
 ```
+
+The [benchmark](docs/code/implementation.md#tests) compares estimated call
+and result costs for the same HTML and evidence. Locating part of a long page
+can save substantial context; reading every window can cost more than a single
+`web_fetch`. Schema cost is shown separately. Estimates are not billed tokens.
 
 `npm test` runs the unit suites in a throwaway copy of the package, so the
 plugin directory keeps no `node_modules` links that could shadow the profile's

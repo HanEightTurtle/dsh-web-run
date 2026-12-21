@@ -2,102 +2,67 @@
 
 ## Purpose
 
-`dsh-web-run` is a DeepSeek Harness (DSH) bundle that replaces the official `web_fetch` tool with a single `web_run` tool (keeping the official `web_search` tool). `web_run` supports token-efficient document operations over HTTP and full interaction on a live patchright-driven Chromium page:
-
-- `open`: load a URL in `mode: "http"` (static document), `mode: "browser"` (live interactive page) or `mode: "auto"` (fast HTTP first, escalate to a live browser page on bot challenge or client-rendered shell), with optional `lineno` preview anchor.
-- `response_length`: `short` (default), `medium` or `long` scales per-call output budgets without exceeding configured ceilings.
-- `outline` / `find` / `read_range`: headings/links/controls, bounded search and bounded line reads of the stored document.
-- `click`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `reload`: operate on a live browser page by ref/selector/label; refs are stable per document (removed refs are never reused); same-URL results report bounded content/heading/control changes and focus moves.
-- `close`: close a document and any live browser page behind it.
-
-Static HTTP documents only support `open`, `outline`, `find`, `read_range` and `close`; calling an interactive action on one fails with an error telling the model to reopen with `mode: "browser"`. Search is deliberately not part of `web_run`: use the official `web_search` to discover URLs. The bundle patch disables the host `web_fetch` tool (`fetch: false`, `search: true`) and the plugin also hides an inherited `web_fetch` tool per agent; unloading restores it.
+`dsh-web-run` replaces the model-facing `web_fetch` tool with `web_run` where available, keeping the official `web_search`. Its goal is to answer a question about a page with fewer calls and fewer model-visible tokens, without making the rest of the page unreachable. It supports reusable HTTP documents and live patchright Chromium pages. It does not implement search, screenshots or image generation.
 
 ## Current state and host baseline
 
-- Package version: `0.2.2` (`package.json`; `package-lock.json` root version must match). Runtime code and client do not export a version.
-- DSH baseline: `0.3.0-rc.3` through `0.3.x` (`engines.dsh` `>=0.3.0-rc.3 <0.4.0-0`) with peers `@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-web`, `@deepseek-ai/dsh-http-proxy` (`>=0.3.0-rc.3 <0.4.0-0`) and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`), all non-optional; Node.js `>=24.9.0` for the plugin, while DSH `0.3.0-rc.3` itself requires `^24.22.3 || >=26.13.1`.
-- DSH tool-registry integration: `web_run` declares `host: 'independent'` and puts its model-facing rules in its description and parameter descriptions (no `ToolDefinition.guidance` section). Per-agent `restrict({ deny: ['web_fetch'] })` is installed unconditionally because unknown deny names are accepted and it survives later preset tools and preset switches, without a `tools/change` listener. Because `dsh-tool-web` decides its prompt sections from its own Agent registry rather than the resolved tool scope, the same agent scope shadows `tool:web_fetch` and `tool:web_search` so no hidden-tool guidance leaks into the prompt. The bundle patch overrides the DSH 0.3 `preset-chat` row so Chat allows `web_search` and `web_run` and disables `web_fetch`.
-- Runtime dependencies: `impit`, `patchright`, `turndown`, `@joplin/turndown-plugin-gfm`, `@mixmark-io/domino` (patchright includes the Playwright client; do not add `playwright-core`).
-- Published on npm with tag-triggered CI (`publish.yml`, trusted publishing / OIDC, provenance); no npm token in the repository or Actions secrets. Git installs use SHA-256 64-character commits which current DSH Git update checks cannot update in place; prefer npm package for ordinary use.
-- The very first publish of a new package name needs one manual granular npm token because npm cannot pre-bind a trusted publisher before the package exists; afterwards tag-driven CI publishes.
+- Package `0.2.2`. Keep `package.json` and `package-lock.json` root versions in sync.
+- DSH `0.3.0-rc.3` through `0.3.x` (`>=0.3.0-rc.3 <0.4.0-0`), with required peers `@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-web` and `@deepseek-ai/dsh-http-proxy` in that range and `@deepseek-ai/schemastery` `>=3.19.0 <4.0.0`. The plugin needs Node.js `>=24.9.0`; DSH `0.3.0-rc.3` needs `^24.22.3 || >=26.13.1`.
+- Runtime dependencies: `impit`, `patchright` (includes the Playwright client), `turndown`, `@joplin/turndown-plugin-gfm`, `@mixmark-io/domino`.
+- Prefer npm installs: DSH Git update checks cannot update this repository's SHA-256 commits in place. Release mechanics are in the [README](../README.md).
 
 ## Scope and constraints
 
-### Behavior
+### Product scope
 
-- Browser pages open as an **ordinary page** by default: a local launch uses one persistent profile (`launchPersistentContext`, directory configured by `userDataDir` or per-user plugin data directory), and an endpoint connection reuses the endpoint browser's existing default context when it has one (or creates one shared context for that connection). Each render/live document gets its own tab/page and closes only that page; cookies/logins persist and are shared across documents, agents and sessions while the profile/shared context lives. `isolated: true` restores a fresh anonymous context per document.
-- While `isolated` is off, the explicit browser proxy setting is ignored for ordinary pages (settings disables the field and shows why); the proxy still applies to static HTTP fetches and to browser contexts when `isolated` is true. `userAgent`/`ignoreHttpsErrors` overrides and a DSH proxy route the existing context cannot apply are rejected with a hint to set `isolated: true` in ordinary endpoint mode.
-- `mode: "auto"` uses `classify.js` on the HTTP bytes (no extra request): transport failures that are not DNS/refused/certificate, challenge responses and JS shells escalate to a live browser page; DNS/refused/certificate/unsupported media/charset/cap errors return the original error with a short diagnostic while raw details stay in `cause` and debug logs; cancellation/deadline return `WEB_ABORTED`/`WEB_FETCH_TIMEOUT`.
-- Browser fallback that still lands on a challenge or unresolved shell is reported as an error; an auto-mode shell waits against the HTTP visible-text baseline (same shell predicate, bounded by settle/timeout/deadline) before that error is raised; equal-length content changes count as rendered content; navigation timeout retains the rendered page only with a final main-frame HTTP response, non-`about:blank` URL and a non-empty shell.
-- Both tiers enforce the same destination policy and five-redirect hop cap; loopback/private/link-local/shared (CGNAT) destinations are blocked by default unless `allowPrivateAddresses`; other non-public ranges including IPv4 fake-IP `198.18.0.0/15` are allowed.
-- Documents and live pages are bounded per agent/session by count and idle TTL (expired pages actively reclaimed); live pages globally bounded; concurrency bounded FIFO; the shared browser is closed when no render or live page remains.
-- `web_run` has no search action and no screenshot/image action; results are text and bounded document state. Document state is derived in memory, not in the session log; after restart/plugin reload old `doc_id`s are gone.
-- The plugin has no own state file; settings live in the active profile's `web-run` row and are saved through `configEditor` restarting the plugin.
+- The plugin owns request dispatch, extraction, navigation, targeting, resumable results and cleanup. DSH owns search, tool permissions, profile storage and global proxy configuration. See [architecture](architecture.md) for the integration boundary.
+- Documents are in-memory, per-agent derived state. Restart or plugin reload invalidates IDs. Browser cookies and local storage are shared by default; use `isolated: true` for anonymous contexts. See [document and browser lifecycle](architecture.md#document-and-browser-lifecycle).
+- A response budget limits what goes into one message, not where the next read can start. Source and storage limits are separate: a document cut by those limits must say so. See [actions and results](modules/actions-and-results.md).
 
 ### Data and safety
 
-- Never commit credentials, `.env`, profile files, real browser data/cookies or test artifacts; workspace `node_modules`, `.test-home/` and `coverage/` are local only.
-- URL fields, displayed URLs and Markdown link/image targets redact sensitive query-parameter values; page content is marked as untrusted external content.
-- Local browsers route every HTTP request and CONNECT tunnel through a loopback bridge that validates destinations and applies DSH proxy policy per URL; proxy credentials are added only by the bridge when connecting to an upstream proxy and never exposed to the browser context. Explicit SOCKS proxies are rejected; authenticated proxies are refused.
-- Plugin-owned contexts block service workers, cancel downloads and close popups; external endpoint default contexts use page-scoped routing with documented best-effort limits; use `isolated: true` or trusted egress controls when strict isolation is required.
-- Destination checks resolve names before connecting and on each hop but do not pin the resolved address against DNS rebinding; strict SSRF isolation needs network egress controls. For a proxied route, final name resolution is delegated to the trusted upstream proxy.
-- Interactive browser actions can mutate site state and have the same tool permissions as other tools; deployments needing read-only browsing should restrict the tool or require approval.
+- Treat external content as untrusted data. Redact sensitive query values in displayed URLs and Markdown targets. Never commit credentials, profiles, cookies or test artifacts.
+- Enforce the [destination policy](architecture.md#destination-policy) at the actual request boundary. DNS checks cannot pin final addresses. Proxied resolution and strict isolation depend on the trusted upstream and deployment egress controls.
+- Site interactions can have side effects. Deployments needing read-only access should restrict or require approval for the tool. Do not repeat an uncertain action to recover a snapshot.
 
 ### Repository and documentation conventions
 
-- `docs/` records only current landed behavior and knowledge; entry and level rules are in [docs/README.md](README.md). Lower levels link to upper constraints instead of repeating them.
-- Temporary scripts, probes and drafts go in the ignored `temp/<session ID or title>/`; builds, tests and runtime do not depend on `temp/`.
-- Local profile details and cross-project maintenance belong in `AGENTS.md` and `.local/`, both ignored by Git.
-- Changing code, defaults, action contracts or release metadata updates the owning documentation level and regression tests.
+Document current behavior at the [owning level](README.md). Update affected tests and docs together. Local environment, restart and maintenance instructions belong in ignored `AGENTS.md` and `.local/`. Temporary evidence belongs in ignored `temp/<session ID or title>/`. Commit, push, tag and publish only after acceptance and an explicit request.
 
-## Flows and issue bucket
-
-Project flows are split into the main flow (trunk), special cases (branches) and an issue bucket. The main flow covers the vast majority of changes; a special case states its trigger, the added/removed/replaced steps relative to the main flow, where it rejoins the main flow and how it is verified; anything neither covers goes to the issue bucket for periodic agent review.
+## Flows and the two questions
 
 ### Main flow
 
-1. **Change and verify.** Confirm the owning documentation level and affected DSH web/tools seam; update tests and docs together. Run `npm run check` (syntax checks + manifest/locale/icon checker) and `npm test` (`node test/run.mjs`; copies sources to a temp copy, links DSH peers, runs offline `node --test`). Set `BROWSER_TEST_ENDPOINT` to include the opt-in real-browser smoke test.
-2. **Version and publish.** Sync `package.json` version, `package-lock.json` root version, README current version/release notes, locale metadata and the awesome entry. Commit/push `main`; publish to npm (new package first publish needs one manual granular token; afterwards tag `vX.Y.Z` triggers CI trusted publishing with provenance and tag/package agreement assertion).
-3. **Problem handling.** Existing flows handle known failures by their module rules. Anything neither the main flow nor a special case explains: preserve config, logs and reproduction evidence without retrying uncertain requests/actions, record a de-identified entry in the issue bucket, and fix the owning level plus regression tests before closing the entry.
+1. Start from a URL, using `web_search` only if discovery is needed. Use `open` with a literal `pattern` when the target is known.
+2. Fetch HTTP once, classify the bytes already received and store a readable document. Return short text directly, matching lines, or a preview with the next position.
+3. Stop when the answer is present. Otherwise reuse `doc_id`: `find` for wording, `outline` for structure, `read_range` for context. Continue from the returned position rather than reopening the URL.
+4. Close live pages when done. Idle and capacity cleanup reclaim unused state.
 
 ### Special cases
 
-| Trigger | Steps relative to the main flow | Rejoin and verification |
+| Trigger | Change to the main flow | Rejoin and verify |
 | --- | --- | --- |
-| Browser endpoint or existing default context | Ordinary mode reuses the endpoint's existing default context or creates one shared context; explicit proxy ignored for browser pages, overrides that the existing context cannot apply are rejected with hint to use `isolated: true`; page-scoped routing has documented best-effort limits | Use `isolated: true` or trusted egress when needed, return to main flow; verify with `test/browser.test.mjs`, `test/settings.test.mjs` |
-| Client-side redirect/reload replaces document mid-read or navigation timeout | Snapshot retried/rejected when URL/document-generation/navigation sequence changes; timeout returns rendered page only under the retention conditions, otherwise browser failure not fabricated HTTP 200 | Return to main fetch path; verify with `test/browser.test.mjs` |
-| HTTP document receives interactive action or `auto` sees a challenge/JS shell | Static documents reject interactive actions with reopen-with-`mode:"browser"` error; `auto` escalates to live browser only on documented evidence; non-escalating transport errors keep original error and short diagnostic | Follow the error/hint, return to main flow; verify with `test/web-run.test.mjs`, `test/browser.test.mjs` |
-| Destination blocked or redirect over cap | Reject with `WEB_BLOCKED_URL` in both tiers and every observed hop; sixth redirect rejected before send; `allowPrivateAddresses` opts into local/intranet destinations | Return to main fetch path; verify with `test/policy.test.js`, `test/browser.test.mjs` |
-| External endpoint context has service workers/popups or WebSocket route conflict | Service workers not blocked in external default context, popup first request cannot be intercepted, redirect dispatched before passive stop, WebSocket routing unavailable if another client owns binding; these are reported/limited rather than silently fixed | Use `isolated: true`/trusted egress when strict isolation matters; verify with `test/browser.test.mjs` |
-| Settings save conflict/invalid fields or probe isolation | Save validates candidate before `configEditor`; conflicting source/target or override fields rejected; probes use isolated context/temporary profile so they do not contend for `userDataDir` and leave default context pages untouched | Fix settings and save, return to main flow; verify with `test/settings.test.mjs` |
+| Interaction is intended | Open directly in `browser` mode instead of doing an HTTP probe | At step 3 use the live controls, act once, check the delta and refresh only if needed; test ref identity and target resolution |
+| Challenge, likely shell or recoverable transport failure | Try a live page in step 2; don't reject usable text or controls just because the text didn't change | Return to step 3 on success; test static short pages, slow rendering, unresolved loading screens and challenges separately |
+| Output window ends | Continue with the next line, first-line offset or outline item | Stay at step 3; verify that paging misses no matches, links or controls and does not refetch HTTP |
+| Source or storage limit cuts a document | Distinguish unavailable source from omitted output | Report the relevant limit at step 3; do not claim missing text is absent from the original |
 
-### Issue bucket and review
-
-The issue bucket records unknown scenarios outside the main flow and known special cases, plus items awaiting a decision because evidence is missing. The machine issue bucket is `.local/issues.md`, ignored by Git.
-
-1. Merge duplicates; record first/last date, known occurrence count, impact, de-identified evidence, status, next review date and conclusion. Mark unknown counts as unknown and never double-count one event.
-2. Before a write-capable maintenance task starts, check the review date per `AGENTS.md`; review all open items on the first maintenance after 7 days since the last review, and earlier when the same issue recurs or affects usability. Read-only tasks only report findings and do not edit records or widen authorization.
-3. Answer both questions below for each open item and record the trade-off. Fix reproducible common defects in the main flow; add a special case with a clear trigger and regression tests; keep observing with the next evidence to collect when evidence is insufficient; record the closure basis when resolved or no longer applicable.
-4. Update the review date and conclusion after a full review; never mark unreviewed items handled. There is no background scheduled job.
+For an unknown scenario, keep reproducible evidence rather than a permanent rule. Once confirmed, fix the owning layer and add a regression or describe the new special case and its rejoin point.
 
 ### The two questions
 
-Maintain every main-flow step, special case and issue-bucket item by asking the same two questions:
+1. What does the ordinary user pay if the exception does not happen?
+2. Would handling it only after evidence appears still be timely?
 
-1. If the exception did not happen this time, what did the ordinary user pay extra for it?
-2. Would this work still be timely if done only after signs appear?
+| Decision | Ordinary cost | Can it wait? |
+| --- | --- | --- |
+| Keep a reusable document | Parsing and bounded memory | No: refetching may change the page or lose live state |
+| Return an outline or more results | Tokens and potentially another call | Yes: defer until requested; include the next position and live targets when useful |
+| Launch Chromium and wait for rendering | Startup, page resources and latency | Yes for static reads; no for explicit interaction |
+| Validate a new destination or a mutation target | Request or driver checks | No: a wrong request or click cannot be undone by checking later |
 
-If the extra cost and timing trade-off cannot be stated, do not add the step or branch; keep observing or record it in the issue bucket.
+Measure task completion, calls, request count and estimated call/result tokens against the same `web_fetch` content. Report schema cost separately. Full reads can cost more than one direct fetch. See [benchmark and tests](code/implementation.md#tests).
 
 ## Repository layout
 
-| Path | Content |
-| --- | --- |
-| `index.js` | Tool registration, `Config` schema, defaults and exports |
-| `lib/` | Tool dispatch/document store, HTTP tier, browser tier, classification/policy, proxy bridge/test, settings RPC |
-| `client.js` | Settings page client |
-| `test/` | Offline tests and opt-in real-browser smoke |
-| `scripts/check-manifest.mjs` | Release checks |
-| `cordis.patch.yml`, `locale/`, `assets/icon-180.png`, `icon.svg`, `contrib/` | Bundle patch, metadata, icons and awesome entry |
-| `docs/` | Current state and knowledge docs, entry in [docs/README.md](README.md) |
-| `temp/`, `AGENTS.md`, `.local/` | Ignored temporary work, local maintenance and issue bucket |
+See the [source map](code/implementation.md#source-map) for runtime, settings and tests. Bundle integration is in `cordis.patch.yml`, `locale/` and the icons; `scripts/check-manifest.mjs` checks release metadata.
