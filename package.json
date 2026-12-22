@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-run",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "description": "Token-efficient web_run tool for DeepSeek Harness: static HTTP document operations (outline/find/read_range) and live patchright browser sessions with full interaction",
   "icon": "./assets/icon-180.png",
@@ -31,9 +31,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check lib/browser.js && node --check lib/classify.js && node --check lib/document.js && node --check lib/fetch-utils.js && node --check lib/http-tier.js && node --check lib/policy.js && node --check lib/proxy-bridge.js && node --check lib/proxy-test.js && node --check lib/settings-rpc.js && node --check lib/web-run.js && node scripts/check-manifest.mjs",
+    "check": "node --check index.js && node --check client.js && node --check lib/browser.js && node --check lib/classify.js && node --check lib/document.js && node --check lib/fetch-utils.js && node --check lib/http-tier.js && node --check lib/policy.js && node --check lib/proxy-bridge.js && node --check lib/proxy-test.js && node --check lib/search.js && node --check lib/settings-rpc.js && node --check lib/web-run.js && node scripts/check-manifest.mjs",
     "test": "node test/run.mjs",
     "benchmark": "node test/run.mjs --benchmark",
+    "benchmark:usage": "node test/usage.mjs",
     "preversion": "npm run check && npm test",
     "prepublishOnly": "npm run check && npm test"
   },

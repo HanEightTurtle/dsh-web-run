@@ -43,7 +43,17 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
         + '</p><script src="/todomvc.js"></script><script src="/noop.js"></script>')
     } else if (url.pathname === '/interactive') {
       response.writeHead(200, { 'content-type': 'text/html' })
-      response.end('<h1>Counter</h1><button onclick="document.querySelector(\'h1\').textContent=\'Counted\'">Count</button>')
+      response.end(`<h1>Counter</h1>
+        <span role="button" style="pointer-events:none">Decorative</span>
+        <button onclick="document.querySelector('h1').textContent='Counted'">Count</button>
+        <a href="#details" style="position:absolute;clip-path:inset(50%)"
+           onclick="event.preventDefault();document.querySelector('h1').textContent='Jumped'">Jump</a>
+        <button style="pointer-events:none" onclick="document.querySelector('h1').textContent='Child clicked'">
+          <span style="pointer-events:auto">Child</span>
+        </button>
+        <button style="position:absolute;left:-9999px">Away</button>
+        <div style="height:200vh"></div>
+        <button id="details" onclick="document.querySelector('h1').textContent='Below clicked'">Below</button>`)
     } else {
       response.writeHead(404).end()
     }
@@ -78,6 +88,17 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   const interactiveId = /doc_id=(d[0-9a-z]+-\d+)/.exec(interactive)[1]
   const clicked = await runtime.execute(undefined, { action: 'click', doc_id: interactiveId, ref: 1 })
   assert.match(clicked, /Counted/)
+  assert.match(interactive, /\[2\] link "Jump" .*\[press, not click\]/)
+  assert.match(interactive, /\[4\] button "Away" \[press, not click\]/)
+  for (const target of [{ ref: 2 }, { selector: 'a' }, { label: 'Jump' }]) {
+    await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: interactiveId, ...target }), /fully clipped.*use press/)
+  }
+  const jumped = await runtime.execute(undefined, { action: 'press', doc_id: interactiveId, ref: 2, key: 'Enter' })
+  assert.match(jumped, /Jumped/)
+  const child = await runtime.execute(undefined, { action: 'click', doc_id: interactiveId, ref: 3 })
+  assert.match(child, /Child clicked/)
+  const below = await runtime.execute(undefined, { action: 'click', doc_id: interactiveId, ref: 5 })
+  assert.match(below, /Below clicked/)
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: interactiveId, direction: 'down', amount: 10 })
   assert.match(scrolled, /Action scroll completed/)
   assert.match(scrolled, /Scroll position:/)

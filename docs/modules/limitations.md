@@ -49,6 +49,12 @@ This page records operational limitations and residual risks of `web_run`. Norma
   consume memory before truncation. Truncated documents identify which limit cut
   the content; later content is unavailable until the limit is raised or the
   page is reopened.
+- **Control hints are not a guarantee of click success.** The preflight
+  recognizes clear blockers such as an empty clip, disabled pointer events
+  without an eligible descendant, and some positions unreachable by scrolling.
+  Scrollable offscreen targets and uncertain cases (overlays, animations,
+  complex clips and nested scrolling) remain subject to normal driver checks
+  and timeouts. A `press` hint does not guarantee the site binds a given key.
 - **Bounded waiting can still end in an unresolved or stale state.** Wait
   bounds, hydration stability and shell evidence are owned by
   [architecture.md](../architecture.md#how-a-fetch-is-served). A page that needs

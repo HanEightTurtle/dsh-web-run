@@ -10,15 +10,16 @@ a live patchright-driven Chromium page:
   opens a live browser page when the HTTP result looks like a bot challenge or a
   client-rendered JavaScript shell. Supply `pattern` to get matching lines in
   the first call, or `lineno` to jump to a preview. Short documents can fit
-  in one reply. HTTP headings and link lists are returned only on request.
-  Browser searches also defer the control list to `outline`; the live page
-  remains available for immediate interaction by label or selector.
+  in one reply. Sparse hits can include a nearby heading; a unique live table
+  key can return the row's action refs. Use `outline` for full lists.
 - `response_length`: `short` (default), `medium` or `long` scales the output
   budgets for one call without exceeding configured ceilings.
-- `outline`: list headings plus links (HTTP) or visible interactive controls
-  with numeric refs (browser). Follow `outline start=…` for the next window.
-- `find` / `read_range`: search the stored document (visible wording matches
-  even when Markdown escapes symbols) or read a bounded line range without
+- `outline`: list headings plus links (HTTP) or interactive controls with
+  numeric refs (browser). Follow `outline start=…` for the next window.
+  `[press, not click]` marks a focusable control without a usable pointer
+  target. Use `press` with the intended key; `click` never sends keys instead.
+- `find` / `read_range`: search stored Markdown and unescaped wording, with a
+  labeled same-line visible-text fallback, or read a bounded line range without
   returning the whole page. Reuse `doc_id` and the suggested `start` and
   `char_offset` to continue without another HTTP request.
 - `click`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `reload`:
@@ -225,4 +226,4 @@ skipped.
 
 ## License
 
-MIT. Current version: `0.2.2`.
+MIT. Current version: `0.2.3`.

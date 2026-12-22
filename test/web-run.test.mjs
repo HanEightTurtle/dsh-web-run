@@ -203,6 +203,36 @@ test('table matches include the correct columns once per table and resume with c
   assert.equal(opens, 2)
 })
 
+test('wide tables preserve key and last value in order, without expanding snippet budgets', async t => {
+  const url = 'https://192.0.2.1/prices'
+  const html = `<table><tr><th>Key</th><th>${'Notes '.repeat(20)}</th><th>Price</th></tr>`
+    + `<tr><td>item|4</td><td>${'📘'.repeat(90)}middle-value</td><td>$42</td></tr>`
+    + `<tr><td>item|5</td><td>${'y'.repeat(120)}</td><td>$62</td></tr></table>`
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const open = await runtime.execute(undefined, { action: 'open', url, pattern: 'item|' })
+  assert.match(open, /Columns \(line 1\): \|Key\|Notes .*…\|Price\|/)
+  assert.equal(open.match(/Columns/g).length, 1)
+  assert.match(open, /L3: \|item\\\|4\|📘+…\|\$42\|/u)
+  assert.match(open, /L4: \|item\\\|5\|y+…\|\$62\|/)
+  assert.ok(open.isWellFormed())
+  for (const [, row] of open.matchAll(/^(?:Columns .*?|L\d+): (.+)$/gm)) assert.ok(row.length <= 75)
+  const doc_id = docIdFrom(open)
+  for (const pattern of ['middle-value', '$42']) {
+    const result = await runtime.execute(undefined, { action: 'find', doc_id, pattern })
+    assert.match(result, /L3: \|item\\\|4\|.*\|\$42\|/)
+    assert.ok(result.includes(pattern))
+  }
+  const full = await runtime.execute(undefined, { action: 'read_range', doc_id, start: 3, end: 3 })
+  assert.ok(full.includes('📘'.repeat(90)))
+  // The first hit is the header itself. Don't lose the column budget on subsequent rows.
+  const all = await runtime.execute(undefined, { action: 'find', doc_id, pattern: 'e' })
+  assert.match(all, /L1: \|Key\|Notes .*…\|Price\|/)
+  assert.match(all, /L3: .*\|\$42\|/)
+  assert.doesNotMatch(all, /Columns/)
+})
+
 test('headerless tables keep their first data row and literal pipes searchable', async t => {
   const url = 'https://192.0.2.1/operators'
   const html = '<table><tr><td><code>a||b</code></td><td>OR</td></tr><tr><td>B</td><td>Second</td></tr></table>'
@@ -235,6 +265,76 @@ test('find matches unescaped Markdown text and stored escaped text', async t => 
   assert.match(brackets, /Found 1 match in 1 line/)
 })
 
+test('open and find merge source spans in escaped prose and inline code, earliest first', async t => {
+  const url = 'https://192.0.2.1/mixed'
+  const html = `<p>web_run = 30; ${'x'.repeat(120)} <code>web_run</code> = 45</p>`
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const pattern = 'web_run'
+  const open = await runtime.execute(undefined, { action: 'open', url, pattern })
+  const doc_id = docIdFrom(open)
+  for (const output of [open, await runtime.execute(undefined, { action: 'find', doc_id, pattern })]) {
+    assert.match(output, /Found 2 matches in 1 line:/)
+    assert.match(output, /L1: web\\_run = 30; .* \(2 matches\)/)
+    assert.doesNotMatch(output, /= 45|char_offset|find start=/)
+  }
+  for (const [term, count] of [['web\\_run', 1], ['_', 2], ['run', 2]]) {
+    const output = await runtime.execute(undefined, { action: 'find', doc_id, pattern: term })
+    assert.match(output, new RegExp(`Found ${count} match`))
+  }
+})
+
+test('sparse hits include the nearest distinct heading once; broad queries pay no heading cost', async t => {
+  const url = 'https://192.0.2.1/options'
+  const html = '<h1>Options</h1><h2>HTTP</h2><p>timeout 30</p><p>timeout 45</p>'
+    + '<h2>Browser</h2><p>timeout 90</p><p>time limit</p>'
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const open = await runtime.execute(undefined, { action: 'open', url, pattern: 'timeout' })
+  assert.ok(open.includes('§ HTTP (L3)\nL5: timeout 30\nL7: timeout 45\n§ Browser (L9)\nL11: timeout 90'), open)
+  const find = pattern => runtime.execute(undefined, { action: 'find', doc_id: docIdFrom(open), pattern, max_matches: 1 })
+  assert.doesNotMatch(await find('time'), /§/)
+  assert.doesNotMatch(await find('Browser'), /§/)
+})
+
+test('visible search follows exact misses across inline markup, preserving source cursors and paging', async t => {
+  const url = 'https://192.0.2.1/guide'
+  const prefix = '📘'.repeat(1200)
+  const html = `<p>${prefix}默认<strong>超时</strong>为30秒</p><p>默认<em>超时</em>为60秒</p>`
+    + '<p>use <code>web_run</code></p><p><a href="/license(v2)?token=SECRET">License</a> fee: 20</p>'
+    + '<p>exact hit</p><p>exact <strong>hit</strong></p><p><code>raw**inside**</code></p>'
+    + '<pre>默认**超时**\nraw\\_code</pre><p><code>raw\\_code</code></p>'
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const pattern = '默认超时'
+  const open = await runtime.execute(undefined, { action: 'open', url, pattern, max_matches: 1 })
+  assert.match(open, /Found 2 matches in 2 lines \(visible text\):/)
+  assert.match(open, /L1: .*默认超时为30秒/)
+  assert.ok(open.includes(`Context: read_range start=1 char_offset=${prefix.length}`))
+  const doc_id = docIdFrom(open)
+  const find = (pattern, options) => runtime.execute(undefined, { action: 'find', doc_id, pattern, ...options })
+  const start = Number(/find start=(\d+)/.exec(open)[1])
+  assert.equal(start, 3)
+  assert.match(await find(pattern, { start }), /from line 3 \(visible text\):\nL3: 默认超时为60秒/)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id, start: 1, char_offset: prefix.length })
+  assert.ok(range.includes('1: 默认**超时**为30秒'))
+  assert.match(await find('use web_run'), /visible text.*\nL5: use web_run/)
+  assert.match(await find('license fee'), /visible text.*\nL7: License fee: 20/)
+  assert.match(await find('license fee', { case_sensitive: true }), /No matches/)
+  const exact = await find('exact hit')
+  assert.match(exact, /Found 1 match in 1 line:\nL9: exact hit/)
+  assert.doesNotMatch(exact, /visible text/)
+  assert.match(await find('rawinside'), /No matches/)
+  assert.match(await find('raw_code'), /No matches/)
+  assert.match(await find('raw\\_code'), /Found 2 matches/)
+  const target = await find('/license')
+  assert.match(target, /Found 1 match in 1 line:/)
+  assert.doesNotMatch(target, /SECRET/)
+})
+
 test('preformatted code blocks preserve line breaks through wrappers and br', async t => {
   const origin = await htmlFixture(t)
   const runtime = new WebRunRuntime(ctx, localConfig(), {})
@@ -246,6 +346,26 @@ test('preformatted code blocks preserve line breaks through wrappers and br', as
   assert.match(range, /4: function Board\(\) \{\n5:   return 1;\n6: \n7: \}/)
   assert.match(range, /alpha/)
   assert.match(range, /11: alpha\n12: beta/)
+})
+
+test('pre keeps all visible code siblings, indentation and blank lines, even in highlighted wrappers', async t => {
+  const url = 'https://192.0.2.1/pre'
+  const html = '<pre><code class="language-js">rate=<span hidden>999</span>24</code>\n'
+    + '<code>  alpha<br>    <span>beta</span></code>\n\n\n\nlast</pre>'
+    + '<div class="highlight-source-py"><pre><code>one<span aria-hidden="true">hidden</span>'
+    + '<span style="display:none !important">hidden</span><br>two</code></pre></div>'
+    + '<pre><code hidden class="language-hidden">hidden</code>visible</pre>'
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const doc_id = docIdFrom(await runtime.execute(undefined, { action: 'open', url }))
+  const full = await runtime.execute(undefined, { action: 'read_range', doc_id, response_length: 'long' })
+  assert.ok(full.includes('```js\nrate=24\n  alpha\n    beta\n\n\n\nlast\n```'), full)
+  assert.ok(full.includes('```py\none\ntwo\n```'), full)
+  assert.ok(full.includes('```\nvisible\n```'), full)
+  assert.doesNotMatch(full, /hidden|rate=999/)
+  assert.match(await runtime.execute(undefined, { action: 'find', doc_id, pattern: 'beta' }), /L4:     beta/)
+  assert.match(await runtime.execute(undefined, { action: 'find', doc_id, pattern: '999' }), /No matches/)
 })
 
 test('HTTP mode reports a likely shell but never escalates by itself', async t => {
@@ -261,6 +381,37 @@ test('HTTP mode reports a likely shell but never escalates by itself', async t =
   assert.match(opened, /HTTP content looks like a JavaScript shell/)
   assert.match(opened, /mode: "browser"/)
   assert.equal(browserOpens, 0)
+})
+
+test('auto rechecks hidden filler after conversion without a second HTTP request or a temporary slot', async t => {
+  const url = 'https://192.0.2.1/hidden'
+  const hidden = `<div hidden>${'x'.repeat(360)}</div>`
+  const shell = `${hidden}<main id="app">Loading…</main><script type="module" src="app.js"></script>`
+  let html = shell, requests = 0, opens = 0
+  const http = { async fetch() { requests++; return { url, statusCode: 200, kind: 'html', html } } }
+  const browser = { async openLive(url) {
+    opens++
+    if (opens === 1) return offlineBrowser.openLive(url)
+    const page = { url: () => url, content: () => shell, evaluate: () => ({ controls: [] }) }
+    return { ok: true, status: 200, url, html: shell, session: { page, async close() {} } }
+  } }
+  const runtime = new WebRunRuntime(ctx, Config({ maxDocuments: 1, renderSettleMs: 0 }), { http, browser })
+  t.after(() => runtime.dispose())
+  const open = mode => runtime.execute(undefined, { action: 'open', url, pattern: 'item-4', mode })
+  assert.match(await open('http'), /HTTP content looks like a JavaScript shell/)
+  assert.equal(opens, 0)
+  const result = await open('auto')
+  assert.match(result, /\(browser, live page.*Detected a likely JavaScript shell.*item-4\|\$48/s)
+  assert.equal(requests, 2)
+  assert.equal(opens, 1)
+  await assert.rejects(open('auto'), /unresolved JavaScript shell/)
+  const found = await runtime.execute(undefined, { action: 'find', doc_id: docIdFrom(result), pattern: 'item-4' })
+  assert.match(found, /item-4\|\$48/)
+  for (html of [shell.replace('Loading…', 'Useful'), `${hidden}<p>Loading…</p>`]) {
+    assert.match(await open('auto'), /\(http, HTTP 200\)/)
+  }
+  assert.equal(opens, 2)
+  assert.equal(requests, 5)
 })
 
 test('auto mode keeps ordinary pages on HTTP and escalates likely shells to a live page', async t => {
@@ -534,6 +685,28 @@ test('HTTP conversion caps source HTML at maxHtmlChars before applying maxBodyCh
   const missing = await bodyCapped.execute(undefined, { action: 'find', doc_id: bodyId, pattern: 'Second' })
   assert.match(missing, /No matches/)
   assert.match(missing, /Truncation: .*maxBodyChars/)
+})
+
+test('streamed text reports the actual byte and character limits across document actions', async t => {
+  const url = 'https://192.0.2.1/stream'
+  const body = `body\n${'x'.repeat(100)}TARGET`
+  for (const [maxResponseBytes, maxBodyChars] of [[20, 200], [200, 20], [40, 20]]) {
+    const runtime = new WebRunRuntime(ctx, Config({ maxResponseBytes, maxBodyChars }))
+    t.after(() => runtime.dispose())
+    // Real HTTP decoder, stream limits and document construction, no Content-Length.
+    runtime.http.send = async () => new Response(body, { headers: { 'content-type': 'text/plain' } })
+    const open = await runtime.execute(undefined, { action: 'open', url, mode: 'http' })
+    const doc_id = docIdFrom(open)
+    const find = await runtime.execute(undefined, { action: 'find', doc_id, pattern: 'TARGET' })
+    assert.match(find, /No matches/)
+    for (const output of [open, find, await runtime.execute(undefined, { action: 'read_range', doc_id }),
+      await runtime.execute(undefined, { action: 'outline', doc_id })]) {
+      assert.match(output, /Truncation: .*Later content is unavailable/)
+      assert.equal(output.includes('maxResponseBytes'), maxResponseBytes < body.length)
+      assert.equal(output.includes('maxBodyChars'), maxBodyChars < Math.min(body.length, maxResponseBytes))
+      assert.doesNotMatch(output, /maxHtmlChars/)
+    }
+  }
 })
 
 test('explicit read_range end beyond the document reports the document end instead of truncation', async t => {
@@ -839,6 +1012,37 @@ test('find and read_range respect exact character ceilings with usable continuat
     tiny.execute(undefined, { action: 'read_range', doc_id: docIdFrom(tinyOpened), end: 1, response_length: 'long' }),
     /read_range character budget \(2\) is too small/,
   )
+})
+
+test('deep matches give a UTF-16 read cursor independent of the next matching line', async t => {
+  const url = 'https://192.0.2.1/long'
+  const prefix = 'start: ' + 'a\\_b'.repeat(2300) + '📘'.repeat(21) + 'x'
+  const body = `Summary\n${prefix}web\\_run${'y'.repeat(120)}answer=42 web_run\nweb_run`
+  let requests = 0
+  const http = { async fetch() { requests++; return { url, statusCode: 200, kind: 'text', body } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const pattern = 'web_run'
+  const open = await runtime.execute(undefined, { action: 'open', url, pattern, max_matches: 1 })
+  const doc_id = docIdFrom(open)
+  const found = await runtime.execute(undefined, { action: 'find', doc_id, pattern, max_matches: 1 })
+  for (const output of [open, found]) {
+    assert.ok(output.isWellFormed())
+    assert.match(output, /Found 3 matches in 2 lines:/)
+    assert.match(output, /L2: .*web\\_run.* \(2 matches\)/)
+    assert.ok(output.includes(`Context: read_range start=2 char_offset=${prefix.length}`))
+    assert.doesNotMatch(output, /answer=42/)
+    assert.match(output, /1 more matching line; find start=3/)
+  }
+  const [, line, offset] = /read_range start=(\d+) char_offset=(\d+)/.exec(found)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id, start: +line, char_offset: +offset })
+  assert.match(range, /2: web\\_run.*answer=42/)
+  const next = await runtime.execute(undefined, { action: 'find', doc_id, pattern, start: 3 })
+  assert.match(next, /L3: web_run/)
+  assert.doesNotMatch(next, /char_offset|find start=/)
+  const near = await runtime.execute(undefined, { action: 'find', doc_id, pattern: 'a_b' })
+  assert.doesNotMatch(near, /char_offset/)
+  assert.equal(requests, 1)
 })
 
 test('preview and read_range offsets resume directly through subsequent lines', async t => {
@@ -1248,16 +1452,21 @@ test('stable pages with text-fragment directives are accepted as coherent snapsh
   assert.match(opened, /Alpha/)
 })
 
-test('browser lookup defers controls; a paged outline keeps every row ref actionable', async t => {
+test('browser lookup exposes only the matching row refs; paged outlines keep every ref actionable', async t => {
   const url = 'https://192.0.2.1/records'
   const runtime = new WebRunRuntime(ctx, Config({ actionSettleMs: 0 }), { browser: offlineBrowser })
   t.after(() => runtime.dispose())
   const open = await runtime.execute(undefined, { action: 'open', mode: 'browser', url, pattern: 'item-4' })
   assert.match(open, /Columns .*\|Key\|Price\|Actions\|/)
   assert.match(open, /item-4\|\$48/)
-  assert.match(open, /For controls: outline/)
-  assert.doesNotMatch(open, /Controls:|More controls|Preview:|link "Edit"/)
+  assert.match(open, /\[7\] Edit \[8\] View$/)
+  assert.doesNotMatch(open, /For controls|Controls:|More controls|Preview:|link "Edit"|\[5\]/)
   const doc_id = docIdFrom(open)
+  const find = pattern => runtime.execute(undefined, { action: 'find', doc_id, pattern })
+  assert.match(await find('item-4'), /\[7\] Edit \[8\] View$/)
+  for (const pattern of ['item-1', 'item-8', 'item-11', '$48', 'item-']) {
+    assert.match(await find(pattern), /For controls: outline/, pattern)
+  }
   const first = await runtime.execute(undefined, { action: 'outline', doc_id })
   assert.equal(first.match(/link "Edit"/g).length, 1)
   assert.equal(first.match(/link "View"/g).length, 1)
@@ -1266,12 +1475,101 @@ test('browser lookup defers controls; a paged outline keeps every row ref action
   const rest = await runtime.execute(undefined, { action: 'outline', doc_id, start: 16 })
   assert.match(rest, /link "View" .*\[16\] "item-8"/)
   assert.doesNotMatch(rest, /More: outline/)
+  assert.match(await find('item-4'), /For controls: outline/)
+  assert.match(await find('item-11'), /\[21\] Edit \[22\] View$/)
   const refs = [...(first + rest).matchAll(/\[(\d+)\]/g)].map(match => Number(match[1]))
   assert.deepEqual(refs.sort((a, b) => a - b), Array.from({ length: 24 }, (_, i) => i + 1))
   const last = await runtime.execute(undefined, { action: 'outline', doc_id, start: 24 })
   assert.match(last, /\[24\] link "View" .*row "item-12"/)
   const clicked = await runtime.execute(undefined, { action: 'click', doc_id, ref: 7 })
   assert.match(clicked, /Edit: item-4/)
+})
+
+test('browser lookup defers ambiguous, truncated and split row refs to outline', async t => {
+  const url = 'https://192.0.2.1/records'
+  for (const [maxControls, key, duplicate] of [[7, 'item-4'], [30, 'item-5'], [30, 'x'.repeat(41)], [30, 'item-4', true]]) {
+    const browser = { async openLive(url) {
+      const opened = await offlineBrowser.openLive(url)
+      opened.session.page.evaluate(({ key, duplicate }) => {
+        const row = document.querySelectorAll('tr')[4]
+        row.firstElementChild.textContent = key
+        if (duplicate) row.querySelectorAll('a')[1].textContent = 'Edit'
+      }, { key, duplicate })
+      return opened
+    } }
+    const runtime = new WebRunRuntime(ctx, Config({ maxControls }), { browser })
+    t.after(() => runtime.dispose())
+    const open = await runtime.execute(undefined, { action: 'open', mode: 'browser', url, pattern: key })
+    assert.match(open, /For controls: outline/)
+    assert.doesNotMatch(open, /\[\d+\] Edit/)
+  }
+})
+
+test('keyboard-only controls have distinct refs and live preflight never substitutes an action', async t => {
+  const url = 'https://192.0.2.1/controls'
+  const opened = await offlineBrowser.openLive(url)
+  const page = opened.session.page
+  page.evaluate(() => {
+    document.body.innerHTML = '<button id="first">Save as</button>'
+      + '<button id="save" style="pointer-events:none">Save</button>'
+      + '<button id="jump" style="clip-path:inset(50%)">Jump</button>'
+      + '<button id="normal">Jump</button><span role="button" id="dead" style="pointer-events:none">Noise</span>'
+      + '<input aria-label="Search" style="pointer-events:none">'
+      + '<select aria-label="Color" style="pointer-events:none"><option>Blue</option></select>'
+  })
+  const actions = []
+  const locate = page.locator
+  page.locator = selector => {
+    const locator = locate(selector)
+    const record = (method, arg) => actions.push([method, locator.evaluate(node => node.id || node.tagName), arg])
+    return {
+      ...locator,
+      first() { return this },
+      count: () => 1,
+      click() { record('click') },
+      press(key) { record('press', key) },
+      fill(text) { record('fill', text) },
+      selectOption(value) { record('select', value.index) },
+    }
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser: { openLive: () => opened } })
+  t.after(() => runtime.dispose())
+  const initial = await runtime.execute(undefined, { action: 'open', url, mode: 'browser' })
+  const doc_id = docIdFrom(initial)
+  const run = (action, args) => runtime.execute(undefined, { action, doc_id, ...args })
+  assert.match(initial, /\[2\] button "Save" \[press, not click\]/)
+  assert.match(initial, /\[3\] button "Jump" \[press, not click\]\n\[4\] button "Jump"\n/)
+  assert.doesNotMatch(initial, /button "Noise"/)
+  for (const args of [{ ref: 2 }, { selector: '#save' }, { label: 'Save' }]) {
+    await assert.rejects(run('click', args), /pointer-events: none.*use press/)
+  }
+  await assert.rejects(run('click', { ref: 3 }), /fully clipped.*use press/)
+  await assert.rejects(run('click', { selector: '#dead' }), /pointer-events: none.*outline/)
+  await assert.rejects(run('press', { selector: '#dead', key: 'Enter' }), /not focusable/)
+  page.evaluate(() => { document.getElementById('normal').style.pointerEvents = 'none' })
+  await assert.rejects(run('click', { ref: 4 }), /pointer-events: none.*use press/)
+  assert.deepEqual(actions, [])
+  const changed = await run('press', { ref: 2, key: 'Enter' })
+  assert.match(changed, /~ \[4\] button "Jump" \[press, not click\]/)
+  page.evaluate(() => { document.getElementById('save').style.pointerEvents = 'auto' })
+  const clicked = await run('click', { ref: 2 })
+  assert.match(clicked, /~ \[2\] button "Save"(?:\n|$)/)
+  await run('type', { label: 'Search', text: 'alpha' })
+  await run('select', { label: 'Color', text: 'Blue' })
+  assert.deepEqual(actions, [['press', 'save', 'Enter'], ['click', 'save', undefined], ['fill', 'INPUT', 'alpha'], ['select', 'SELECT', 0]])
+})
+
+test('inline row refs defer to outline when a control needs keyboard interaction', async t => {
+  const url = 'https://192.0.2.1/records'
+  const opened = await offlineBrowser.openLive(url)
+  opened.session.page.evaluate(() => { document.querySelectorAll('a')[6].style.pointerEvents = 'none' })
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser: { openLive: () => opened } })
+  t.after(() => runtime.dispose())
+  const result = await runtime.execute(undefined, { action: 'open', url, mode: 'browser', pattern: 'item-4' })
+  assert.match(result, /For controls: outline/)
+  assert.doesNotMatch(result, /\[7\] Edit/)
+  const outline = await runtime.execute(undefined, { action: 'outline', doc_id: docIdFrom(result) })
+  assert.match(outline, /\[7\] link "Edit" .*\[press, not click\] \(row "item-4"\)/)
 })
 
 test('a browser search miss still permits direct interaction without re-opening', async t => {
@@ -1503,6 +1801,7 @@ test('select action chooses an option and reports selected text and focus change
       content: async () => '<html><head><title>Form</title></head><body><label>Color<select><option>Red</option><option>Blue</option></select></label></body></html>',
       evaluate: async (fn, ...args) => {
         if (fn?.name === 'extractControlsInPage') {
+          if (args[0]?.label) return { found: true }
           return {
             title: 'Form',
             controls: [{ ref: 1, uid: 'c1', tag: 'select', label: 'Color', value: state.value, selected: state.selected }],
@@ -1512,7 +1811,6 @@ test('select action chooses an option and reports selected text and focus change
             href: 'http://127.0.0.1/form',
           }
         }
-        if (fn?.name === 'findLabelTargetInPage') return { found: true }
         return undefined
       },
       locator: (selector) => {
@@ -1621,14 +1919,14 @@ test('type fails fast when its target or focused element is not editable', async
     page: {
       url: () => 'http://127.0.0.1/form',
       content: async () => '<html><head><title>Form</title></head><body><h1>Form</h1><input readonly value="fixed"></body></html>',
-      evaluate: async (fn) => {
-        if (fn?.name === 'extractControlsInPage') {
+      evaluate: async (fn, arg) => {
+        if (fn?.name === 'extractControlsInPage' && arg) {
           return { title: 'Form', controls: [{ ref: 1, tag: 'input', type: 'text', label: 'Fixed', value: 'fixed' }], readyState: 'complete', docToken: 'tok-form', href: 'http://127.0.0.1/form' }
         }
         if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok-form', href: 'http://127.0.0.1/form', readyState: 'complete' }
-        if (fn?.name === 'inspectTargetInPage') {
+        if (fn?.name === 'extractControlsInPage') {
           if (failFocus) throw new Error('focus inspection failed')
-          return runInNewContext(`(${fn})()`, { document })
+          return runInNewContext(`(${fn})()`, { document, window: { getComputedStyle: element => element.style } })
         }
         return undefined
       },
@@ -1638,7 +1936,7 @@ test('type fails fast when its target or focused element is not editable', async
           async count() { return 1 },
           async evaluate(fn) {
             if (selector === '#missing') throw new Error('Timeout 15000ms exceeded during inspection')
-            return runInNewContext(`(${fn})(input)`, { input })
+            return runInNewContext(`(${fn})(input)`, { input, window: { getComputedStyle: element => element.style } })
           },
           async fill(text) { typed.push(text) },
           async click() { typed.push('clicked') },
@@ -2077,6 +2375,7 @@ test('plugin apply registers web_run with model-facing rules in its schema and v
   assert.match(registered[0].description, /cite the URL/)
   assert.match(registered[0].description, /web_search/)
   assert.match(registered[0].description, /Open with pattern/)
+  assert.match(registered[0].description, /Omit unused or default arguments/)
   assert.match(registered[0].parameters.properties.start.description, /find.*outline/)
   assert.match(registered[0].parameters.properties.action.description, /mode: "browser"/)
   assert.match(registered[0].parameters.properties.response_length.description, /short/)
@@ -2170,10 +2469,9 @@ function liveBrowserFixture() {
           return locatorFor('label')
         },
         async evaluate(fn, ...args) {
-          if (fn?.name === 'extractControlsInPage') return { title: 'App fixture', controls: controls() }
-          if (typeof fn === 'function' && String(fn).includes('document.readyState')) return record.readyState
-          if (fn?.name === 'findLabelTargetInPage') {
+          if (fn?.name === 'extractControlsInPage') {
             const query = args[0]
+            if (!query?.label) return { title: 'App fixture', controls: controls() }
             record.labelQueries.push(query)
             const label = String(query?.label ?? '').trim().toLowerCase()
             const action = query?.action
@@ -2182,6 +2480,7 @@ function liveBrowserFixture() {
             if (label === 'disabled') return { found: false, reason: 'disabled' }
             return { found: false, reason: 'not-found' }
           }
+          if (typeof fn === 'function' && String(fn).includes('document.readyState')) return record.readyState
           if (fn?.name === 'scrollPageInPage') {
             if (args.length > 1 || (args[0] !== undefined && (typeof args[0] !== 'object' || args[0] === null || Array.isArray(args[0])))) {
               throw new Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.')
@@ -2684,6 +2983,10 @@ test('normal browser pages skip render settling and an unresolved shell gets a r
   const shellOpened = await shellRuntime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/shell', mode: 'browser' })
   assert.match(shellOpened, /still looks like an unrendered JavaScript shell/)
   assert.match(shellOpened, /Call outline to refresh/)
+  const doc_id = docIdFrom(shellOpened)
+  const miss = await shellRuntime.execute(undefined, { action: 'find', doc_id, pattern: 'ready' })
+  assert.match(miss, /Call outline to refresh.*\nNo matches/)
+  assert.match(await shellRuntime.execute(undefined, { action: 'read_range', doc_id }), /Call outline to refresh/)
 })
 
 test('short rendered pages with script markers are not reported as unrendered shells', async t => {

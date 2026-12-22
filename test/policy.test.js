@@ -16,12 +16,13 @@ import {
 } from '../lib/policy.js'
 import {
   challengeEvidence,
+  convertedShell,
   escalationReason,
   looksLikeChallenge,
   looksLikeShell,
   visibleTextLength,
 } from '../lib/classify.js'
-import { analyzeContent, extractControlsInPage, findLabelTargetInPage, parseHtmlDocument, snapshotControls } from '../lib/document.js'
+import { analyzeContent, extractControlsInPage, parseHtmlDocument, snapshotControls } from '../lib/document.js'
 
 const headers = (entries = {}) => ({ get: (name) => entries[name.toLowerCase()] ?? null })
 
@@ -195,6 +196,20 @@ test('looksLikeShell detects modern SPA and document.write shells without analyt
   assert.equal(looksLikeShell(docWrite, 300), true)
   const counters = '<html><body><h1>Hi</h1>' + '<script src="https://www.google-analytics.com/analytics.js"></script>'.repeat(3) + '</body></html>'
   assert.equal(looksLikeShell(counters, 300), false)
+})
+
+test('only complete loading HTML with application evidence gets a converted shell retry', () => {
+  const http = { kind: 'html', statusCode: 200, html: '<main id="app">Loading…</main><script src="app.js"></script>' }
+  const doc = { markdown: 'Loading…', truncated: false }
+  assert.ok(convertedShell(http, doc, 300))
+  assert.ok(convertedShell(http, { markdown: '' }, 300))
+  assert.ok(!convertedShell(http, doc, 5))
+  assert.ok(!convertedShell(http, { ...doc, truncated: true }, 300))
+  assert.ok(!convertedShell(http, { markdown: 'Loading complete.' }, 300))
+  for (const change of [{ statusCode: 404 }, { kind: 'text' }, { html: '<main id="app"></main>' },
+    { html: '<script src="metrics.js"></script>' }, { html: '<script type="module" src="analytics.js"></script>' }]) {
+    assert.ok(!convertedShell({ ...http, ...change }, doc, 300))
+  }
 })
 
 test('truncateHtml cuts on a safe boundary and closes open raw-text blocks', () => {
@@ -418,7 +433,7 @@ test('parseHtmlDocument resolves links against <base> and skips hidden links', (
   assert.deepEqual(parsed.links, [{ text: 'Help', href: 'https://fixture.invalid/manual/help' }])
 })
 
-test('findLabelTargetInPage prefers visible interactive exact matches and fails soft on disabled controls', () => {
+test('extractControlsInPage prefers visible interactive exact matches and fails soft on disabled controls', () => {
   const make = (tagName, attributes = {}, extra = {}) => {
     const attrs = new Map(Object.entries(attributes).map(([key, value]) => [key, String(value)]))
     const element = {
@@ -465,43 +480,43 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
   globalThis.document = document
   globalThis.window = window
   try {
-    const linkResult = findLabelTargetInPage({ label: 'All', action: 'click' })
+    const linkResult = extractControlsInPage({ label: 'All', action: 'click' })
     assert.equal(linkResult.found, true)
     assert.equal(allLink.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(toggleLabel.getAttribute('data-dsh-web-run-label-target'), null)
 
-    const labelResult = findLabelTargetInPage({ label: 'Toggle All Input', action: 'click' })
+    const labelResult = extractControlsInPage({ label: 'Toggle All Input', action: 'click' })
     assert.equal(labelResult.found, true)
     assert.equal(checkbox.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(toggleLabel.getAttribute('data-dsh-web-run-label-target'), null)
     assert.equal(allLink.getAttribute('data-dsh-web-run-label-target'), null)
 
-    const typeResult = findLabelTargetInPage({ label: 'Search', action: 'type' })
+    const typeResult = extractControlsInPage({ label: 'Search', action: 'type' })
     assert.equal(typeResult.found, true)
     assert.equal(searchInput.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(searchButton.getAttribute('data-dsh-web-run-label-target'), null)
 
-    const clickResult = findLabelTargetInPage({ label: 'Search', action: 'click' })
+    const clickResult = extractControlsInPage({ label: 'Search', action: 'click' })
     assert.equal(clickResult.found, true)
     assert.equal(searchButton.getAttribute('data-dsh-web-run-label-target'), '1')
     assert.equal(searchInput.getAttribute('data-dsh-web-run-label-target'), null)
 
-    const selectResult = findLabelTargetInPage({ label: 'Color', action: 'select' })
+    const selectResult = extractControlsInPage({ label: 'Color', action: 'select' })
     assert.equal(selectResult.found, true)
     assert.equal(colorSelect.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(findLabelTargetInPage({ label: 'Search', action: 'select' }).found, false)
+    assert.equal(extractControlsInPage({ label: 'Search', action: 'select' }).found, false)
 
-    const disabled = findLabelTargetInPage({ label: 'Go', action: 'click' })
+    const disabled = extractControlsInPage({ label: 'Go', action: 'click' })
     assert.deepEqual(disabled, { found: false, reason: 'disabled' })
     const partial = make('button', {}, { innerText: 'Go to checkout' })
     elements.unshift(partial)
-    assert.deepEqual(findLabelTargetInPage({ label: 'Go', action: 'click' }), { found: false, reason: 'disabled' })
+    assert.deepEqual(extractControlsInPage({ label: 'Go', action: 'click' }), { found: false, reason: 'disabled' })
     assert.equal(partial.getAttribute('data-dsh-web-run-label-target'), null)
     const enabled = make('button', {}, { innerText: 'Go' })
     elements.push(enabled)
-    assert.equal(findLabelTargetInPage({ label: 'Go', action: 'click' }).found, true)
+    assert.equal(extractControlsInPage({ label: 'Go', action: 'click' }).found, true)
     assert.equal(enabled.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(findLabelTargetInPage({ label: 'Missing', action: 'click' }).found, false)
+    assert.equal(extractControlsInPage({ label: 'Missing', action: 'click' }).found, false)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
@@ -510,7 +525,7 @@ test('findLabelTargetInPage prefers visible interactive exact matches and fails 
   }
 })
 
-test('findLabelTargetInPage matches aria-labelledby accessible names', () => {
+test('extractControlsInPage matches aria-labelledby accessible names', () => {
   const attrs = new Map([['type', 'text'], ['aria-labelledby', 'lbl-1']])
   const input = {
     tagName: 'INPUT',
@@ -540,7 +555,7 @@ test('findLabelTargetInPage matches aria-labelledby accessible names', () => {
   globalThis.document = document
   globalThis.window = window
   try {
-    const result = findLabelTargetInPage({ label: 'Email address', action: 'type' })
+    const result = extractControlsInPage({ label: 'Email address', action: 'type' })
     assert.equal(result.found, true)
     assert.equal(input.getAttribute('data-dsh-web-run-label-target'), '1')
   } finally {
@@ -551,7 +566,7 @@ test('findLabelTargetInPage matches aria-labelledby accessible names', () => {
   }
 })
 
-test('findLabelTargetInPage fails fast for labels whose associated control is disabled', () => {
+test('extractControlsInPage fails fast for labels whose associated control is disabled', () => {
   const previousDocument = globalThis.document
   const previousWindow = globalThis.window
   const document = domino.createDocument(
@@ -562,10 +577,10 @@ test('findLabelTargetInPage fails fast for labels whose associated control is di
   globalThis.document = document
   globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
   try {
-    const byFor = findLabelTargetInPage({ label: 'Disabled input', action: 'click' })
+    const byFor = extractControlsInPage({ label: 'Disabled input', action: 'click' })
     assert.deepEqual(byFor, { found: false, reason: 'disabled' })
     assert.equal(document.querySelector('label').getAttribute('data-dsh-web-run-label-target'), null)
-    const wrapped = findLabelTargetInPage({ label: 'Wrapped control', action: 'click' })
+    const wrapped = extractControlsInPage({ label: 'Wrapped control', action: 'click' })
     assert.deepEqual(wrapped, { found: false, reason: 'disabled' })
     assert.equal(document.getElementById('wrapped-label').getAttribute('data-dsh-web-run-label-target'), null)
   } finally {
@@ -604,7 +619,7 @@ test('extractControlsInPage never copies a password input value into its label',
   globalThis.document = document
   globalThis.window = window
   try {
-    const result = extractControlsInPage(10)
+    const result = extractControlsInPage({ maxControls: 10, offset: 0 })
     assert.equal(result.controls.length, 1)
     assert.equal(result.controls[0].type, 'password')
     assert.equal(result.controls[0].label, '')
@@ -653,7 +668,7 @@ test('extractControlsInPage prefers associated labels and does not use a text in
   globalThis.document = document
   globalThis.window = window
   try {
-    const result = extractControlsInPage(10)
+    const result = extractControlsInPage({ maxControls: 10, offset: 0 })
     assert.equal(result.controls.length, 2)
     assert.equal(result.controls[0].label, 'Customer name')
     assert.equal(result.controls[0].value, 'Ada')
@@ -677,10 +692,10 @@ test('extractControlsInPage marks truncated control extraction at maxControls', 
   globalThis.document = document
   globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
   try {
-    const limited = extractControlsInPage(2)
+    const limited = extractControlsInPage({ maxControls: 2, offset: 0 })
     assert.equal(limited.controls.length, 2)
     assert.equal(limited.truncated, true)
-    const complete = extractControlsInPage(3)
+    const complete = extractControlsInPage({ maxControls: 3, offset: 0 })
     assert.equal(complete.controls.length, 3)
     assert.equal(complete.truncated, false)
   } finally {
@@ -693,6 +708,66 @@ test('extractControlsInPage marks truncated control extraction at maxControls', 
     if (previousRefs === undefined) delete globalThis.__dshWebRunControlRefs
     else globalThis.__dshWebRunControlRefs = previousRefs
   }
+})
+
+test('serialized controls distinguish keyboard access, pointer exceptions and scrolled content before paging', async () => {
+  const document = domino.createDocument(`
+    <span role="button" style="pointer-events:none">Decoration</span>
+    <span role="button" tabindex="invalid" style="pointer-events:none">Not focusable</span>
+    <div inert><button>Inactive</button></div>
+    <span role="link" style="clip-path:inset(50%)">Unavailable</span>
+    <a href="#a" style="position:absolute;clip:rect(0px, 0px, 0px, 0px)">Jump</a>
+    <button style="position:absolute;clip:rect(1px,10px,10px,1px)">Partial</button>
+    <span role="button" tabindex="-1" style="clip-path:inset(50% 0px)">Focus</span>
+    <button style="pointer-events:none"><span style="pointer-events:auto">Child</span></button>
+    <button id="low" style="position:absolute">Below</button>
+    <button id="scrolled" style="position:absolute">Above</button>
+    <button id="outside" style="position:absolute">Outside</button>
+    <a href="#b" id="fixed" style="position:fixed">Offscreen</a>
+    <button style="pointer-events:none" disabled>Disabled hidden</button>
+    <button disabled>Disabled</button>`)
+  function place(id, left, top) {
+    document.getElementById(id).getBoundingClientRect = () => ({ left, top, right: left + 10, bottom: top + 10, width: 10, height: 10 })
+  }
+  place('low', 0, 2000)
+  place('scrolled', 0, -300)
+  place('outside', -9999, 10)
+  place('fixed', 0, -50)
+  const window = { getComputedStyle: element => element.style, innerWidth: 500, innerHeight: 400, scrollX: 0, scrollY: 350 }
+  const realm = createContext({ document, window, URL })
+  const page = { evaluate: (fn, arg) => runInContext(`(${fn})`, realm)(arg) }
+  const first = await snapshotControls(page, 3)
+  assert.equal(first.truncated, true)
+  const rest = await snapshotControls(page, 10, 3)
+  assert.equal(rest.truncated, false)
+  const all = [...first.controls, ...rest.controls]
+  assert.deepEqual(all.map(c => c.label), ['Jump', 'Partial', 'Focus', 'Child', 'Below', 'Above', 'Outside', 'Offscreen', 'Disabled'])
+  assert.deepEqual(all.filter(c => c.keyboardOnly).map(c => c.label), ['Jump', 'Focus', 'Outside', 'Offscreen'])
+  assert.equal(all.at(-1).disabled, true)
+  assert.deepEqual(all.map(c => c.ref), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+})
+
+test('a clipped checkbox uses its visible label for click and its own keyboard target for press', () => {
+  const document = domino.createDocument('<label for="accept">Accept</label><input id="accept" type="checkbox" style="clip-path:inset(50%)">')
+  const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
+  const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  for (const [action, expected] of [['click', 'LABEL'], ['press', 'INPUT']]) {
+    assert.ok(inspect({ label: 'Accept', action }).found)
+    assert.equal(document.querySelector('[data-dsh-web-run-label-target]').tagName, expected)
+  }
+})
+
+test('label resolution does not replace an inert exact target or match a wrapped option', () => {
+  const document = domino.createDocument('<button>Save as</button><div inert><button>Save</button></div>'
+    + '<label>Theme<select><option>Ocean</option></select></label>')
+  const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
+  const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  for (const action of ['click', 'press']) {
+    assert.equal(inspect({ label: 'Save', action }).reason, 'disabled')
+    assert.equal(inspect({ label: 'Ocean', action }).reason, 'not-found')
+    assert.equal(document.querySelector('[data-dsh-web-run-label-target]'), null)
+  }
+  assert.equal(inspect({ label: 'Theme', action: 'click' }).found, true)
 })
 
 test('snapshotControls pages by visible position and preserves off-window refs without trusting clones', async () => {
@@ -712,7 +787,7 @@ test('snapshotControls pages by visible position and preserves off-window refs w
   assert.deepEqual(Array.from(initial.controls, c => c.label), ['One', 'Two'])
   assert.equal(initial.truncated, true)
   const next = await snapshotControls(page, 2, 2)
-  assert.deepEqual(calls, [2, { maxControls: 2, offset: 2 }])
+  assert.deepEqual(calls, [{ maxControls: 2, offset: 0 }, { maxControls: 2, offset: 2 }])
   assert.deepEqual(Array.from(next.controls, c => c.label), ['Delivery instructions'])
   assert.equal(next.truncated, false)
   assert.equal(next.focus.ref, initial.controls[0].ref)
@@ -749,7 +824,7 @@ test('extractControlsInPage keeps stable non-reused refs and reports select labe
   globalThis.document = document
   globalThis.window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
   try {
-    const first = extractControlsInPage(10)
+    const first = extractControlsInPage({ maxControls: 10, offset: 0 })
     const selectControl = first.controls.find(control => control.tag === 'select')
     const goControl = first.controls.find(control => control.tag === 'button')
     assert.equal(selectControl.label, 'Pick color')
@@ -763,7 +838,7 @@ test('extractControlsInPage keeps stable non-reused refs and reports select labe
     const replacement = document.createElement('button')
     replacement.textContent = 'New'
     document.body.appendChild(replacement)
-    const second = extractControlsInPage(10)
+    const second = extractControlsInPage({ maxControls: 10, offset: 0 })
     assert.deepEqual(second.controls.map(control => [control.label, control.ref]), [['Go', 2], ['New', 3]])
   } finally {
     if (previousDocument === undefined) delete globalThis.document

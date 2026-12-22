@@ -20,6 +20,7 @@ The model-facing modes, actions, parameters and result bounds are documented in 
 | --- | --- | --- |
 | Tool lifecycle | `index.js`, `lib/web-run.js` | `Config` schema, tool registration, document store, actions, tool hiding |
 | HTTP tier | `lib/http-tier.js`, `lib/document.js`, `lib/fetch-utils.js` | Impersonated HTTP fetch, HTML preprocessing, Markdown document model and bounds |
+| Document search | `lib/search.js` | Shared HTTP/live search over stored lines; bounded hit context from the same snapshot |
 | Browser tier | `lib/browser.js` | Local/persistent/endpoint/isolated contexts, routing, snapshots, action helpers, lifecycle |
 | Classification/policy | `lib/classify.js`, `lib/policy.js` | Challenge/shell detection, destination validation, media/charset policy |
 | Proxy routing | `lib/proxy-bridge.js`, `lib/proxy-test.js` | Loopback policy bridge; settings proxy/browser probes |
@@ -79,6 +80,11 @@ architecture level:
   action closes its live page and waits for the underlying operation to settle.
   Defaults and validation ranges for these fields are listed in
   [modules/configuration.md](modules/configuration.md#configuration).
+- A snapshot advertises available targets; it does not authorize a later
+  action. After resolving a ref (including node identity), selector or label,
+  the live action rechecks the current element. A failed preflight leaves the
+  page open. A possible pointer target still goes through the driver's normal
+  actionability checks. See [interaction and navigation](modules/actions-and-results.md#interaction-and-navigation).
 
 ## Destination policy
 
@@ -156,7 +162,12 @@ navigates the browser:
 | Caller cancellation or request deadline | `WEB_ABORTED` or `WEB_FETCH_TIMEOUT` |
 | Challenge response (`cf-mitigated: challenge`, error status with a challenge marker, or a 200/202 soft challenge page with a strong marker or localized phrase and little visible text) | Live browser page |
 | 2xx HTML below `minTextChars` with framework markup, a dynamic/module script, a non-analytics script and empty app mount, or at least two app scripts and only empty/loading text | Live browser page |
+| Otherwise static 2xx HTML whose complete converted body is empty or only a loading message below `minTextChars`, with an application script and explicit shell evidence | Live browser page; hidden filler may have inflated the first estimate |
 | Any other response, including ordinary 404/500 pages, text and JSON | Static HTTP document |
+
+The converted-body check reuses the prepared HTTP document before storage,
+without a second conversion, request or document slot. Explicit `http` only
+reports a hint. A search miss alone never triggers a browser request.
 
 When the browser tier fails after a challenge-page HTTP result, the call throws
 a `WebError` describing the anti-bot challenge rather than returning the
@@ -165,8 +176,8 @@ marker (weak phrases are matched against visible text only, not inline scripts).
 For an HTTP-classified shell, the browser first waits (bounded by
 `renderSettleMs`, extended while tracked request activity is pending up to
 `browserTimeoutMs`/deadline) until the live page's visible text differs from the
-HTTP shell or is no longer shell-like, using the same shell predicate as HTTP
-escalation, so slow-rendering classic-script pages are not misreported. Only
+HTTP shell or loses its shell evidence. The final check also considers the
+converted body so hidden text cannot disguise an unchanged loading screen. Only
 an unchanged empty/loading body with no visible controls fails as unresolved.
 Readable text or controls survive even if rendering does not change the text.
 

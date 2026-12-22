@@ -33,7 +33,7 @@ export const offlineBrowser = {
         const element = document.querySelector(selector)
         return {
           evaluateAll: (fn, arg) => evaluate(fn, Array.from(document.querySelectorAll(selector)), arg),
-          evaluate: fn => evaluate(fn, element),
+          evaluate: (fn, arg) => evaluate(fn, element, arg),
           click() { document.activeElement = element; choose(element) },
         }
       },
@@ -56,6 +56,7 @@ export const recordsUrl = 'http://192.0.2.1:12345/records'
 export async function browserCosts(cost, endpoint = '') {
   let url = recordsUrl
   let server
+  let requests = 0
   const runtime = new WebRunRuntime({}, Config({ browserEndpoint: endpoint, isolated: true,
     allowPrivateAddresses: true, actionSettleMs: 0, renderSettleMs: 0 }), endpoint ? {} : { browser: offlineBrowser })
   try {
@@ -63,6 +64,7 @@ export async function browserCosts(cost, endpoint = '') {
       const host = fixtureHost(endpoint)
       server = createServer((req, res) => {
         if (req.url !== '/records') return res.writeHead(404).end()
+        requests++
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(recordsHtml)
       })
       server.listen(0, host)
@@ -70,11 +72,17 @@ export async function browserCosts(cost, endpoint = '') {
       url = `http://${host}:${server.address().port}/records`
     }
     const results = []
-    for (const task of ['lookup', 'open → click', 'lookup → outline → click']) {
+    for (const task of ['lookup', 'open → click', 'lookup → click', 'lookup → outline → click']) {
       const steps = {}
+      requests = 0
+      let calls = 0, callTokens = 0, resultTokens = 0
       async function call(args) {
         const result = await runtime.execute(undefined, args)
-        steps[args.action] = cost('web_run', args, result)
+        const step = cost('web_run', args, result)
+        calls++
+        callTokens += step.call
+        resultTokens += step.result
+        steps[args.action] = (steps[args.action] ?? 0) + step.call + step.result
         return result
       }
       const args = { action: 'open', mode: 'browser', url }
@@ -86,14 +94,18 @@ export async function browserCosts(cost, endpoint = '') {
         assert.ok(open.includes('|item-4|$48|'))
       }
       if (task.endsWith('click')) {
-        const controls = args.pattern ? await call({ action: 'outline', doc_id }) : open
-        const edits = controls.split('\n').find(line => line.includes('link "Edit"'))
-        const ref = Number(/\[(\d+)\] "item-4"/.exec(edits)?.[1])
+        const inline = /^\[(\d+)\] Edit\b/m.exec(open)
+        let ref = Number(inline?.[1])
+        if (!ref || task.includes('outline')) {
+          const controls = args.pattern ? await call({ action: 'outline', doc_id }) : open
+          const edits = controls.split('\n').find(line => line.includes('link "Edit"'))
+          ref = Number(/\[(\d+)\] "item-4"/.exec(edits)?.[1])
+        }
         assert.ok(ref, 'item-4 must be paired with its own Edit ref')
         const changed = await call({ action: 'click', doc_id, ref })
         assert.match(changed, /Edit: item-4/)
       }
-      results.push({ task, ...steps, total: Object.values(steps).reduce((a, b) => a + b, 0) })
+      results.push({ task, ...steps, callTokens, resultTokens, total: callTokens + resultTokens, calls, requests })
       await runtime.execute(undefined, { action: 'close', doc_id })
     }
     return results

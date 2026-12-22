@@ -4,11 +4,13 @@ import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { applyWebFetchTool, DEFAULT_FETCH_MAX_OUTPUT_CHARS, formatFetchOutput } from '@deepseek-ai/dsh-tool-web'
 import { apply, Config, WebRunRuntime } from '../index.js'
-import { browserCosts, recordsHtml, recordsUrl } from './browser-sample.mjs'
+import { browserCosts, offlineBrowser, recordsHtml, recordsUrl } from './browser-sample.mjs'
 
 const price = (role, block) => TokenMeter.prototype.estimateMessage({ role, content: [block] })
-const cost = (name, args, text) => price('assistant', { type: 'tool-call', name, arguments: JSON.stringify(args) })
-  + price('tool', { type: 'text', text })
+const cost = (name, args, text) => ({
+  call: price('assistant', { type: 'tool-call', name, arguments: JSON.stringify(args) }),
+  result: price('tool', { type: 'text', text }),
+})
 
 // Capture actual registrations, projecting only the schema visible to the model.
 async function schemas() {
@@ -39,6 +41,8 @@ const sections = n => '<html><head><title>Many headings</title></head><body>'
     return `<h2>Heading ${i}</h2><p>Paragraph ${i} with <a href="/link/${i}">Link ${i}</a> and filler text.</p>`
   }).join('') + '</body></html>'
 const links = Array.from({ length: 250 }, (_, i) => `<p><a href="/guide/${i}">Guide ${i}</a></p>`).join('')
+const wideTable = '<table><tr><th>Key</th><th>Details</th><th>Price</th></tr>'
+  + `<tr><td>item-4</td><td>${'details '.repeat(100)}</td><td>$42</td></tr></table>`
 
 // An API reference: the key and the answer are in different cells. Look up
 // the key, not the answer, and require the value in the returned evidence.
@@ -57,22 +61,24 @@ function reference(rich) {
   return '<table><thead><tr><th>Option</th><th>Default</th><th>Details</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>'
 }
 
-async function compare(task, html, target, { section = false, full = 0, direct = false, table = false } = {}) {
+async function compare(task, html, target, { section = false, full = 0, direct = false, table = false, context, wording } = {}) {
   const url = html === recordsHtml ? recordsUrl : 'https://192.0.2.1/' + (html === article ? 'article' : 'many')
   const baseline = formatFetchOutput({ url, statusCode: 200, body: { kind: 'html', content: html }, truncated: false }, DEFAULT_FETCH_MAX_OUTPUT_CHARS)
-  let requests = 0, total = 0, calls = 0
+  let requests = 0, calls = 0, runCall = 0, runResult = 0
   const runtime = new WebRunRuntime({}, Config({}), { http: { async fetch() {
     requests++
-    return { url, statusCode: 200, kind: 'html', headers: new Headers(), html, body: html, truncated: false }
+    return { url, statusCode: 200, kind: 'html', headers: new Headers(), html }
   } } })
   async function call(args) {
     const result = await runtime.execute(undefined, args)
-    total += cost('web_run', args, result)
+    const step = cost('web_run', args, result)
+    runCall += step.call
+    runResult += step.result
     calls++
     return result
   }
   try {
-    const pattern = target.replace(/with$/, '')
+    const pattern = wording ?? target.replace(/with$/, '')
     const open = await call(direct ? { action: 'open', url, pattern } : { action: 'open', url })
     const doc_id = /doc_id=(\S+)/.exec(open)[1]
     let answer = open
@@ -95,11 +101,21 @@ async function compare(task, html, target, { section = false, full = 0, direct =
         }
       }
     } else {
-      if (!open.includes(target) && !direct) answer = await call({ action: 'find', doc_id, pattern })
+      if (!open.includes(pattern) && !direct) answer = await call({ action: 'find', doc_id, pattern })
       if (section) {
-        const line = Number(/L(\d+):/.exec(answer)[1])
-        answer = await call({ action: 'read_range', doc_id, start: line - 2, end: line })
-        assert.ok(answer.includes(target.replace('Paragraph', 'Heading').replace(' with', '')))
+        // Branch on the presence of heading evidence, not its expected text.
+        if (!/^§ .+ \(L\d+\)$/m.test(answer)) {
+          const line = Number(/L(\d+):/.exec(answer)[1])
+          answer = await call({ action: 'read_range', doc_id, start: line - 2, end: line })
+        }
+        const heading = target.replace('Paragraph', 'Heading').replace(' with', '')
+        assert.ok(baseline.includes(heading) && answer.includes(heading))
+      }
+      if (context) {
+        const cursor = /Context: read_range start=(\d+) char_offset=(\d+)/.exec(answer)
+        assert.ok(cursor, 'a deep hit must identify the context window')
+        answer = await call({ action: 'read_range', doc_id, start: Number(cursor[1]), char_offset: Number(cursor[2]) })
+        assert.ok(baseline.includes(context) && answer.includes(context), `missing context: ${task}`)
       }
     }
     if (table) {
@@ -124,10 +140,23 @@ async function compare(task, html, target, { section = false, full = 0, direct =
         assert.match(output, /item-4.*\$48/)
       }
     }
+    if (html === wideTable) {
+      for (const output of [baseline, answer]) {
+        assert.match(output, /Key.*Details.*Price/)
+        assert.match(output, /item-4.*\$42/)
+      }
+    }
+    if (wording) {
+      assert.match(baseline, /默认.*超时.*30秒/)
+      assert.match(answer, /\(visible text\):\nL\d+: 默认超时为30秒/)
+    }
     assert.ok(baseline.includes(target) && answer.includes(target), `missing evidence: ${task}`)
     assert.equal(requests, 1)
-    const fetch = cost('web_fetch', { url }, baseline)
-    return { task, web_fetch: fetch, web_run: total, calls, saved: `${((1 - total / fetch) * 100).toFixed(1)}%` }
+    const { call: fetchCall, result: fetchResult } = cost('web_fetch', { url }, baseline)
+    const web_fetch = fetchCall + fetchResult
+    const web_run = runCall + runResult
+    return { task, fetchCall, fetchResult, web_fetch, runCall, runResult, web_run, calls, requests,
+      saved: `${((1 - web_run / web_fetch) * 100).toFixed(1)}%` }
   } finally {
     await runtime.dispose()
   }
@@ -137,17 +166,81 @@ function nextRead(text) {
   return /\nMore: read_range start=(\d+)(?: char_offset=(\d+))?$/.exec(text)
 }
 
-console.log('DSH estimates: call + result messages; excludes schema, system prompt and replay. Not billed tokens.')
+/** Score the first reply against independent answer evidence, not the query
+ * string or match count. Time repeated finds separately from conversion. */
+async function searchEvidence() {
+  const html = '<p>默认<strong>超时</strong>为30秒</p><p>默认<em>超时</em>为60秒</p>'
+    + '<p><a href="/license">License</a> fee: $20</p><p>use <code>web_run</code> for pages</p>'
+    + '<pre><code>rate=<span hidden>999</span>24</code>\n<code>beta=72</code></pre>'
+    + '<p>web_run = 30; <code>web_run</code> = 45</p>'
+    + Array.from({ length: 1000 }, (_, i) => `<p>opt_key entry ${i}: ${i * 17} ${'word '.repeat(10)}</p>`).join('')
+  const cases = [
+    ['默认超时', ['30秒', '60秒']], ['License fee', ['$20']], ['use web_run', ['for pages']],
+    ['rate=', ['rate=24']], ['beta=', ['beta=72']], ['web_run =', ['= 30;']],
+    ['entry 999:', ['16983']], ['opt_key entry 999', ['16983']],
+    ['rate=999', []], ['entry 1000', []], ['missing option', []],
+  ]
+  let requests = 0, escalations = 0
+  const runtime = new WebRunRuntime({}, Config({}), {
+    http: { async fetch(url) {
+      requests++
+      const shell = `<div hidden>${'x'.repeat(360)}</div><main id="app">Loading…</main><script type="module" src="app.js"></script>`
+      return { url: url.href, kind: 'html', statusCode: 200, html: url.pathname === '/shell' ? shell : html }
+    } },
+    browser: { async openLive(url) { escalations++; return offlineBrowser.openLive(url) } },
+  })
+  try {
+    const open = await runtime.execute(undefined, { action: 'open', url: 'https://192.0.2.1/reference' })
+    const doc_id = /doc_id=(\S+)/.exec(open)[1]
+    const find = pattern => runtime.execute(undefined, { action: 'find', doc_id, pattern })
+    let correct = 0, missing = 0, extra = 0
+    for (const [pattern, expected] of cases) {
+      const result = await find(pattern)
+      const lines = Array.from(result.matchAll(/^L\d+: (.*)$/gm), m => m[1])
+      const missed = expected.filter(value => !lines.some(line => line.includes(value))).length
+      const unexpected = lines.filter(line => !expected.some(value => line.includes(value))).length
+      missing += missed
+      extra += unexpected
+      if (!missed && !unexpected && lines.length === expected.length && (lines.length || result.includes('No matches'))) correct++
+    }
+    const times = []
+    for (let i = 0; i < 10; i++) for (const [pattern] of cases) {
+      const start = performance.now()
+      await find(pattern)
+      times.push(performance.now() - start)
+    }
+    times.sort((a, b) => a - b)
+    const percentile = p => times[Math.ceil(p * times.length) - 1].toFixed(3)
+    assert.equal(requests, 1)
+    assert.equal(escalations, 0)
+    const rendered = await runtime.execute(undefined, { action: 'open', url: 'https://192.0.2.1/shell', pattern: 'item-4' })
+    assert.match(rendered, /item-4\|\$48/)
+    assert.equal(requests, 2)
+    assert.equal(escalations, 1)
+    console.log(`First-find evidence: ${correct}/${cases.length} correct, ${missing} missing, ${extra} unexpected. `
+      + `Same-document find (${times.length} samples): p50 ${percentile(.5)} ms, p95 ${percentile(.95)} ms. `
+      + `HTTP requests: ${requests}; browser escalations: ${escalations} (loading page only).`)
+    assert.equal(correct, cases.length)
+  } finally {
+    await runtime.dispose()
+  }
+}
+
+console.log('DSH token estimates: call (arguments + framing) and result messages. Not billing or cache usage.')
+console.log('Totals exclude schema, system prompt and replay. HTTP calls and mock requests count web_run only.')
 await schemas()
 const rows = [await compare('short', article, 'needle value')]
 for (const [n, i] of [[30, 27], [300, 275]]) {
   const html = sections(n)
   rows.push(await compare(`find/${n}`, html, `Paragraph ${i} with`))
   rows.push(await compare(`open+pattern/${n}`, html, `Paragraph ${i} with`, { direct: true }))
-  rows.push(await compare(`section/${n}`, html, `Paragraph ${i} with`, { section: true }))
+  rows.push(await compare(`section-preview/${n}`, html, `Paragraph ${i} with`, { section: true }))
+  rows.push(await compare(`section/${n}`, html, `Paragraph ${i} with`, { section: true, direct: true }))
   rows.push(await compare(`full/${n}`, html, `Paragraph ${n} with`, { full: n }))
 }
 rows.push(await compare('links/250', links, '/guide/249'))
+const longLine = `<p>${'filler text '.repeat(750)}price-key ${'-'.repeat(120)} $48</p>`
+rows.push(await compare('long-line', longLine, 'price-key', { direct: true, context: '$48' }))
 for (const rich of [false, true]) {
   const html = reference(rich)
   const kind = rich ? 'rich' : 'plain'
@@ -156,7 +249,10 @@ for (const rich of [false, true]) {
   rows.push(await compare(`full/${kind}`, html, key, { table: true }))
 }
 rows.push(await compare('records/lookup', recordsHtml, 'item-4', { direct: true }))
+rows.push(await compare('lookup/wide', wideTable, 'item-4', { direct: true }))
+rows.push(await compare('lookup/inline', '<p>默认<strong>超时</strong>为30秒</p>', '30秒', { direct: true, wording: '默认超时' }))
 console.table(rows)
+await searchEvidence()
 
 const endpoint = (process.env.BROWSER_TEST_ENDPOINT ?? '').trim()
 console.log(`Browser flows (${endpoint ? 'real endpoint' : 'offline DOM'}): estimated tokens per step; cleanup excluded.`)

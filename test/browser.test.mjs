@@ -17,6 +17,8 @@ import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { Config } from '../index.js'
 import { BrowserTier, playwrightProxy, playwrightBypass, resolveEndpoint, findLocalExecutable, localExecutables, sanitizeDiagnostic, resolveUserDataDir } from '../lib/browser.js'
 import { BRIDGE_ERROR_HEADER, startProxyBridge } from '../lib/proxy-bridge.js'
+import { snapshotControls } from '../lib/document.js'
+import { offlineBrowser, recordsUrl } from './browser-sample.mjs'
 
 const RENDERED = '<html><body><h1>from the fake browser</h1><p>' + 'x'.repeat(400) + '</p></body></html>'
 
@@ -260,6 +262,23 @@ async function openAndClose(tier, url = 'https://example.test/', signal = AbortS
   if (opened.ok) await opened.session.close()
   return opened
 }
+
+test('only complete row labels carry a DOM row identity, independent of the control refs', async () => {
+  const { session } = await offlineBrowser.openLive(recordsUrl)
+  session.page.evaluate(() => {
+    const rows = document.querySelectorAll('tr')
+    rows[2].firstElementChild.textContent = rows[1].firstElementChild.textContent
+    rows[3].firstElementChild.textContent = 'x'.repeat(41)
+  })
+  const { controls } = await snapshotControls(session.page, 6)
+  assert.deepEqual(Array.from(controls, c => c.ref), [1, 2, 3, 4, 5, 6])
+  assert.ok(controls[0].rowUid)
+  assert.equal(controls[0].rowUid, controls[1].rowUid)
+  assert.equal(controls[0].rowLabel, controls[2].rowLabel)
+  assert.notEqual(controls[0].rowUid, controls[2].rowUid)
+  assert.equal(controls[4].rowLabel, 'x'.repeat(40))
+  assert.equal(controls[4].rowUid, undefined)
+})
 
 test('playwrightProxy splits credentials out of the URL and carries bypass', () => {
   assert.deepEqual(playwrightProxy('http://proxy.local:8080'), { server: 'http://proxy.local:8080' })

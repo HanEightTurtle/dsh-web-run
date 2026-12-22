@@ -99,7 +99,7 @@ const dir = await mkdtemp(join(tmpdir(), 'dsh-web-run-test-'))
 try {
   await stage(dir)
   const args = benchmark ? ['test/benchmark.mjs']
-    : ['--test', 'test/policy.test.js', 'test/web-run.test.mjs', 'test/browser.test.mjs', 'test/settings.test.mjs', 'test/manual-smoke.mjs']
+    : ['--test', 'test/policy.test.js', 'test/web-run.test.mjs', 'test/browser.test.mjs', 'test/settings.test.mjs', 'test/usage.test.mjs', 'test/manual-smoke.mjs']
   const child = spawn(process.execPath, args, { cwd: dir, stdio: 'inherit' })
   const code = await new Promise((resolve) => child.on('close', resolve))
   process.exitCode = code ?? 1
