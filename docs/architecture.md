@@ -165,6 +165,8 @@ navigates the browser:
 | Otherwise static 2xx HTML whose complete converted body is empty or only a loading message below `minTextChars`, with an application script and explicit shell evidence | Live browser page; hidden filler may have inflated the first estimate |
 | Any other response, including ordinary 404/500 pages, text and JSON | Static HTTP document |
 
+Embedded CAPTCHA/turnstile widget scripts and generic "captcha" wording on a normal 2xx page are not challenge evidence; generic words only count on an error status.
+
 The converted-body check reuses the prepared HTTP document before storage,
 without a second conversion, request or document slot. Explicit `http` only
 reports a hint. A search miss alone never triggers a browser request.
@@ -193,8 +195,9 @@ activity or a main-frame navigation wait for that activity to go quiet, and
 `open`/`reload` of hydration-capable pages (framework markers, module or
 dynamic scripts) poll a cheap DOM node-identity signature until two
 consecutive polls are stable before the first snapshot. A snapshot that still
-looks unrendered carries a refresh hint; short pages with rendered content or
-only classic scripts are not flagged as shells. Rendered HTML is preprocessed
+looks like an empty/loading shell carries a refresh hint, even when render
+settling is disabled; short pages with rendered content or only classic scripts
+are not flagged as shells. Rendered HTML is preprocessed
 like HTTP HTML and both tiers apply the
 same pre-conversion `maxHtmlChars` cap before `maxBodyChars` bounds the stored
 document. The browser tier gets its browser in one of two ways:

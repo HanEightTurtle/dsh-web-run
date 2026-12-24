@@ -81,7 +81,7 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   assert.match(todo, /Todo/)
   const docId = /doc_id=(d[0-9a-z]+-\d+)/.exec(todo)[1]
   const outline = await runtime.execute(undefined, { action: 'outline', doc_id: docId })
-  assert.match(outline, /Controls:/)
+  assert.match(outline, /# Todo \(line 1\)/)
 
   const interactive = await runtime.execute(undefined, { action: 'open', url: origin + '/interactive', mode: 'browser' })
   assert.match(interactive, /\(browser, live page, HTTP 200\)/)

@@ -1061,6 +1061,38 @@ test('dispose during a live open closes the page and returns failure', async () 
   assert.equal(fake.record.pagesClosed, 1)
 })
 
+test('cancelling openLive while the browser launches closes the late browser', async () => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const fake = fakeDriver()
+  const originalLaunch = fake.module.chromium.launch
+  fake.module.chromium.launch = async (settings) => {
+    entered.resolve()
+    await release.promise
+    return await originalLaunch(settings)
+  }
+  const tier = new BrowserTier(ctx, Config({
+    chromeExecutablePath: process.execPath,
+    isolated: true,
+    browserIdleTimeoutMs: 0,
+  }), {
+    driver: async () => fake.module,
+    endpoint: async () => undefined,
+  })
+  const controller = new AbortController()
+  const opening = tier.openLive('https://example.test/', { signal: controller.signal })
+  await entered.promise
+  controller.abort()
+  const outcome = await opening
+  assert.equal(outcome.ok, false)
+  release.resolve()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(tier.browserPromise, undefined, 'the cancelled launch must not stay cached')
+  assert.equal(fake.record.closed, 1, 'the late browser must be closed')
+  assert.equal(tier.activeRenders, 0)
+  await tier.dispose()
+})
+
 test('cancelling one waiter during shared context creation leaves it for other callers', async () => {
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
@@ -1905,7 +1937,6 @@ test('a local browser always uses the bridge when no explicit proxy is configure
 
 test('browser route blocks private destinations, redirects over the cap and heavy resources', async () => {
   const fake = fakeDriver()
-  const blocked = []
   const tier = new BrowserTier(ctx, { ...baseConfig, browserEndpoint: 'http://127.0.0.1:9222' }, {
     driver: async () => fake.module,
     endpoint: async (config) => config.browserEndpoint,
@@ -1918,7 +1949,9 @@ test('browser route blocks private destinations, redirects over the cap and heav
   const opened = await tier.openLive('https://example.test/', { signal: AbortSignal.timeout(5000) })
   assert.equal(opened.ok, true)
   const handler = fake.record.routeHandler
-  const run = async (url, { resourceType = 'document', frame = null, redirects = 0 } = {}) => {
+  const page = opened.session.page
+  const mainFrame = page.mainFrame()
+  const run = async (url, { resourceType = 'document', frame = mainFrame, redirects = 0 } = {}) => {
     const chain = []
     for (let i = 0; i < redirects; i++) {
       const prev = chain.at(-1)
@@ -1939,13 +1972,30 @@ test('browser route blocks private destinations, redirects over the cap and heav
     })
     return action
   }
-  const mainFrame = { main: true }
-  // Stub routeHandler's frame comparison via the page mainFrame: fake mainFrame
-  // is a fresh object, so exercise subresources/private blocks directly.
   assert.equal(await run('https://example.test/style.css', { resourceType: 'image' }), 'abort:blockedbyclient')
   assert.equal(await run('http://127.0.0.1:18765/', { resourceType: 'xhr' }), 'abort:blockedbyclient')
   assert.equal(await run('https://example.test/app.js', { resourceType: 'script' }), 'continue')
-  blocked.push(mainFrame)
+  assert.equal(await run('https://example.test/doc', { redirects: 5 }), 'continue')
+  assert.equal(await run('https://example.test/doc', { redirects: 6 }), 'abort:blockedbyclient')
+  assert.equal(opened.session.blocked.code, 'WEB_REDIRECT_BLOCKED')
+  assert.match(opened.session.blocked.reason, /maximum of 5 redirects/)
+
+  opened.session.blocked.reason = undefined
+  opened.session.blocked.code = undefined
+  const chain = []
+  for (let i = 0; i < 6; i++) {
+    const prev = chain.at(-1)
+    chain.push({ redirectedFrom: () => prev })
+  }
+  page.emit('request', {
+    url: () => 'https://example.test/redirected',
+    redirectedFrom: () => chain.at(-1),
+    isNavigationRequest: () => true,
+    frame: () => mainFrame,
+  })
+  await setImmediate()
+  assert.equal(page.closed, true)
+  assert.equal(opened.session.blocked.code, 'WEB_REDIRECT_BLOCKED')
   await opened.session.close()
   await tier.dispose()
 })

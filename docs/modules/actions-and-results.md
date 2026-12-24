@@ -10,7 +10,7 @@ Use `web_search` for discovery. `web_run` opens a URL and keeps a reusable docum
 
 When interaction is known to be necessary, use `mode: "browser"` immediately. Interactive actions on a static document explain how to reopen it. They never pretend to perform actions on a downloaded copy.
 
-Page-derived results start with an external-content warning. Document headers identify the ID, tier, status when known, final URL and title. Displayed URLs and Markdown link/image targets (including native Markdown) redact sensitive query values. URLs are length-bounded. Preformatted blocks retain all visible code siblings, indentation and source line breaks including syntax-highlighting wrappers and `<br>`; hidden descendants are omitted.
+Page-derived results start with an external-content warning. Document headers identify the ID, tier, status when known, final URL and title. Displayed URLs and Markdown link/image targets (including native Markdown) redact sensitive query, fragment and embedded-credential values, including bracketed or camelCase parameter names. URLs are length-bounded. Preformatted blocks retain all visible code siblings, indentation and source line breaks including syntax-highlighting wrappers and `<br>`; hidden descendants are omitted.
 
 ## Reading
 
@@ -24,7 +24,7 @@ Page-derived results start with an external-content warning. Document headers id
 
 ### Search evidence
 
-Only when the requested range has no literal hits, `open` and `find` try the same phrase across paired emphasis, inline code delimiters and inline links. A `(visible text)` result shows that wording, not the underlying formatting. `use web_run` can thus match ``use `web_run` ``. Matching stays on one line, respects case settings and leaves code contents literal. This is not fuzzy search or a full Markdown renderer. Line numbers and offsets always refer to the stored original; use the supplied `find start=…` to stay in the same search mode.
+Only when the requested range has no literal hits, `open` and `find` try the same phrase across paired emphasis (including strikethrough), inline code delimiters and inline links. A `(visible text)` result shows that wording, not the underlying formatting. `use web_run` can thus match ``use `web_run` ``. Matching stays on one line, respects case settings and leaves code contents literal. This is not fuzzy search or a full Markdown renderer. Line numbers and offsets always refer to the stored original; use the supplied `find start=…` to stay in the same search mode.
 
 For up to three matching lines, `§ Heading (L7)` gives the nearest preceding heading when useful, once per section. For a table lookup, pass the row key as `pattern`. A regular table uses one Markdown line per row, with `<br>` for line breaks inside cells. `open` and `find` show column names once per matching table when available. These are context, not extra hits. For example:
 
@@ -54,7 +54,7 @@ If the match is on line 72, substitute the returned ID and request only the nece
 
 ## Interaction and navigation
 
-Target a control with one of `ref`, `selector` (CSS) or `label` (accessible text). Visible controls include links, buttons, form fields, summary and interactive ARIA roles. Labels take associated text into account, not option lists or typed input as a name. Password values are never returned. Visually hidden native controls may be addressed by selector or their visible associated label. Exact matches take precedence over substrings; a disabled or inert exact match does not redirect the action to a different, partially matching control.
+Target a control with one of `ref`, `selector` (CSS) or `label` (accessible text). Visible controls include links, buttons, form fields, summary, contenteditable editors and interactive ARIA roles. Labels take associated text into account, not option lists or typed input as a name. Password values are never returned. Visually hidden native controls may be addressed by selector or their visible associated label. Exact matches take precedence over substrings; a disabled or inert exact match does not redirect the action to a different, partially matching control.
 
 Hidden or inert controls and targets with neither pointer nor keyboard access are omitted before paging. A focusable target that cannot receive a click keeps its ref and shows `[press, not click]`. For example, a fully clipped jump link can still be activated explicitly with `press` and `key: "Enter"`. Such rows defer compact search refs to `outline`. The marker does not prevent `type` or `select` on suitable fields.
 

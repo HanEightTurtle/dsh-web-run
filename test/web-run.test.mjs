@@ -335,6 +335,20 @@ test('visible search follows exact misses across inline markup, preserving sourc
   assert.doesNotMatch(target, /SECRET/)
 })
 
+test('visible search matches wording across strikethrough markup', async t => {
+  const url = 'https://192.0.2.1/status'
+  const html = '<p>Status <s>not</s> ready</p>'
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'html', html } } }
+  const runtime = new WebRunRuntime(ctx, Config({}), { http })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url, pattern: 'Status not ready' })
+  assert.match(opened, /Found 1 match in 1 line \(visible text\):/)
+  assert.match(opened, /L1: Status not ready/)
+  const id = docIdFrom(opened)
+  const range = await runtime.execute(undefined, { action: 'read_range', doc_id: id, start: 1, end: 1 })
+  assert.match(range, /1: Status ~~not~~ ready/)
+})
+
 test('preformatted code blocks preserve line breaks through wrappers and br', async t => {
   const origin = await htmlFixture(t)
   const runtime = new WebRunRuntime(ctx, localConfig(), {})
@@ -2729,10 +2743,12 @@ test('open timeout and agent disposal during snapshot close the live page and co
     async dispose() { this.disposed = true },
   }
   const runtime = new WebRunRuntime(ctx, Config({ allowPrivateAddresses: true, requestTimeoutMs: 30, browserTimeoutMs: 1000, actionSettleMs: 0 }), { browser: fakeBrowser })
+  const startedAt = Date.now()
   await assert.rejects(
     runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/', mode: 'browser' }),
     /timed out/,
   )
+  assert.ok(Date.now() - startedAt < 500, 'open timeout waited for stuck snapshot cleanup past the request deadline')
   assert.equal(closeCount, 1)
   releaseSnapshot()
   await runtime.dispose()
@@ -2867,6 +2883,96 @@ test('cancelling a queued live action or outline does not close the existing bro
   const outline = await runtime.execute(undefined, { action: 'outline', doc_id: id })
   assert.match(outline, /Controls:/)
   assert.equal(fake.record.closes, 0)
+})
+
+test('close waits for an active live action instead of racing the page', async t => {
+  const url = 'http://127.0.0.1/app'
+  let closeCalls = 0
+  let clicks = 0
+  let started
+  let releaseClick
+  const clickStarted = new Promise(resolve => { started = resolve })
+  const gate = new Promise(resolve => { releaseClick = resolve })
+  const html = '<html><head><title>App</title></head><body><button>Go</button></body></html>'
+  const session = {
+    page: {
+      url: () => url,
+      content: async () => html,
+      evaluate: async (fn) => {
+        if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok', href: url, readyState: 'complete' }
+        if (fn?.name === 'extractControlsInPage') {
+          return {
+            title: 'App',
+            docToken: 'tok',
+            href: url,
+            readyState: 'complete',
+            controls: [{ ref: 1, uid: 'c1', tag: 'button', label: 'Go' }],
+          }
+        }
+        return undefined
+      },
+      locator: () => ({
+        first() { return this },
+        async count() { return 1 },
+        async evaluate() { return { disabled: false, blocked: false, focusable: true, editable: false, tag: 'button' } },
+        async click() {
+          started()
+          await gate
+          clicks += 1
+        },
+      }),
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {},
+    },
+    blocked: { reason: undefined, code: undefined },
+    async close() { closeCalls += 1 },
+  }
+  const browser = {
+    async openLive(target) {
+      return { ok: true, status: 200, url: target, headers: {}, html, truncated: false, timedOut: false, session }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, localConfig({ renderSettleMs: 0 }), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url, mode: 'browser' })
+  const id = docIdFrom(opened)
+  const clicking = runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 })
+  await clickStarted
+  let closed = false
+  const closing = runtime.execute(undefined, { action: 'close', doc_id: id }).then((value) => {
+    closed = true
+    return value
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false, 'close must wait for the active click')
+  assert.equal(closeCalls, 0)
+  releaseClick()
+  assert.match(await clicking, /Action click completed/)
+  assert.match(await closing, /Closed doc_id=/)
+  assert.equal(clicks, 1)
+  assert.equal(closeCalls, 1)
+  await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1 }), /unknown doc_id/)
+})
+
+test('request timeout bounds waiting for a busy document store lock', async t => {
+  const url = 'https://192.0.2.1/a'
+  const http = { async fetch() { return { url, statusCode: 200, kind: 'text', body: 'hello' } } }
+  const runtime = new WebRunRuntime(ctx, Config({ requestTimeoutMs: 60, actionSettleMs: 0 }), { http })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url })
+  const id = docIdFrom(opened)
+  let release
+  const held = runtime.withStateLock(runtime.anonymous, () => new Promise(resolve => { release = resolve }))
+  await new Promise(resolve => setImmediate(resolve))
+  const started = Date.now()
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'find', doc_id: id, pattern: 'x' }),
+    error => error?.code === 'WEB_FETCH_TIMEOUT',
+  )
+  assert.ok(Date.now() - started < 500, 'find waited for the state lock past the request deadline')
+  release()
+  await held
 })
 
 test('outline refreshes a live browser snapshot and updates refs', async () => {
@@ -3139,6 +3245,145 @@ test('first browser snapshot waits briefly for hydration to replace DOM nodes', 
   assert.doesNotMatch(opened, /Search \(Meta\+k\)/)
   assert.ok(waits >= 2, `expected hydration stability polls, got ${waits}`)
   assert.ok(signatures >= 3, `expected repeated signature reads, got ${signatures}`)
+})
+
+test('browser open waits for hydration after a shell finishes rendering', async t => {
+  const url = 'http://127.0.0.1/app'
+  const shellHtml = '<html><head><title>App</title><script type="module" src="/app.js"></script></head>'
+    + '<body><div id="app">Loading</div></body></html>'
+  const oldHtml = '<html><head><title>App</title><script type="module" src="/app.js"></script></head>'
+    + '<body><h1>Loaded</h1><p>' + 'content '.repeat(30) + '</p><button>Old</button></body></html>'
+  const newHtml = oldHtml.replace('Old', 'New')
+  let phase = 'shell'
+  let polls = 0
+  let signatures = 0
+  const page = {
+    url: () => url,
+    content: async () => phase === 'shell' ? shellHtml : (phase === 'old' ? oldHtml : newHtml),
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok', href: url, readyState: 'complete' }
+      if (fn?.name === 'readDomStabilitySignatureInPage') {
+        signatures += 1
+        if (signatures >= 3) phase = 'new'
+        return { signature: phase === 'new' ? 'new' : 'old', href: url, readyState: 'complete' }
+      }
+      if (fn?.name === 'extractControlsInPage') {
+        return {
+          title: 'App',
+          docToken: 'tok',
+          href: url,
+          readyState: 'complete',
+          controls: [{ ref: 1, uid: phase === 'new' ? 'c2' : 'c1', tag: 'button', label: phase === 'new' ? 'New' : 'Old' }],
+        }
+      }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => {
+      polls += 1
+      if (phase === 'shell' && polls >= 1) phase = 'old'
+    },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const browser = {
+    async openLive(target) {
+      return { ok: true, status: 200, url: target, headers: {}, html: shellHtml, truncated: false, timedOut: false, session }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({
+    allowPrivateAddresses: true,
+    actionSettleMs: 0,
+    renderSettleMs: 2000,
+    browserTimeoutMs: 2000,
+  }), { browser })
+  t.after(() => runtime.dispose())
+  const opened = await runtime.execute(undefined, { action: 'open', url, mode: 'browser' })
+  assert.match(opened, /button "New"/)
+  assert.doesNotMatch(opened, /button "Old"/)
+  assert.ok(signatures >= 1, 'hydration signature was not polled after the shell rendered')
+})
+
+test('loading snapshots keep the refresh hint when HTML changes or settling is off', async t => {
+  const url = 'http://127.0.0.1/load'
+  for (const renderSettleMs of [500, 0]) {
+    let polls = 0
+    const loadingHtml = () => `<html><head><title>App</title></head><body>`
+      + `<div id="app" class="load-${polls}">Loading ${polls}</div><script src="/app.js"></script></body></html>`
+    const page = {
+      url: () => url,
+      content: async () => loadingHtml(),
+      evaluate: async (fn) => {
+        if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok', href: url, readyState: 'complete' }
+        if (fn?.name === 'extractControlsInPage') {
+          return { title: 'App', docToken: 'tok', href: url, readyState: 'complete', controls: [] }
+        }
+        return undefined
+      },
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => { polls += 1 },
+    }
+    const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+    const html = loadingHtml()
+    const browser = {
+      async openLive(target) {
+        return { ok: true, status: 200, url: target, headers: {}, html, truncated: false, timedOut: false, session }
+      },
+      async dispose() {},
+    }
+    const runtime = new WebRunRuntime(ctx, Config({
+      allowPrivateAddresses: true,
+      actionSettleMs: 0,
+      renderSettleMs,
+      browserTimeoutMs: 1000,
+    }), { browser })
+    try {
+      const opened = await runtime.execute(undefined, { action: 'open', url, mode: 'browser' })
+      assert.match(opened, /Call outline to refresh/, `renderSettleMs=${renderSettleMs}`)
+    } finally {
+      await runtime.dispose()
+    }
+  }
+})
+
+test('render settling polls for the full configured window', async t => {
+  const url = 'http://127.0.0.1/slow'
+  let polls = 0
+  const loadingHtml = () => `<html><head><title>App</title></head><body>`
+    + `<div id="app" class="load-${polls}">Loading</div><script src="/app.js"></script></body></html>`
+  const page = {
+    url: () => url,
+    content: async () => loadingHtml(),
+    evaluate: async (fn) => {
+      if (fn?.name === 'readDocumentMarkerInPage') return { token: 'tok', href: url, readyState: 'complete' }
+      if (fn?.name === 'extractControlsInPage') {
+        return { title: 'App', docToken: 'tok', href: url, readyState: 'complete', controls: [] }
+      }
+      return undefined
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => { polls += 1 },
+  }
+  const session = { page, blocked: { reason: undefined, code: undefined }, async close() {} }
+  const html = loadingHtml()
+  const browser = {
+    async openLive(target) {
+      return { ok: true, status: 200, url: target, headers: {}, html, truncated: false, timedOut: false, session }
+    },
+    async dispose() {},
+  }
+  const runtime = new WebRunRuntime(ctx, Config({
+    allowPrivateAddresses: true,
+    actionSettleMs: 0,
+    renderSettleMs: 12000,
+    browserTimeoutMs: 15000,
+  }), { browser })
+  t.after(() => runtime.dispose())
+  const started = Date.now()
+  const opened = await runtime.execute(undefined, { action: 'open', url, mode: 'browser' })
+  assert.ok(polls > 100, `expected more than 100 polls for a 12s window, got ${polls}`)
+  assert.ok(Date.now() - started < 5000, 'the immediate fake waits should not take real time')
+  assert.match(opened, /Call outline to refresh/)
 })
 
 test('actions wait for request and navigation activity triggered by the action before snapshotting', async t => {

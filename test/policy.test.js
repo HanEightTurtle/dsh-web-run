@@ -10,6 +10,7 @@ import {
   validateFetchUrl,
   validateFetchDestination,
   isBlockedAddress,
+  redactDisplayUrl,
   truncateHtml,
   stripNonContentHtml,
   prepareHtmlForConversion,
@@ -22,7 +23,7 @@ import {
   looksLikeShell,
   visibleTextLength,
 } from '../lib/classify.js'
-import { analyzeContent, extractControlsInPage, parseHtmlDocument, snapshotControls } from '../lib/document.js'
+import { analyzeContent, exceedsConversionDepth, extractControlsInPage, parseHtmlDocument, snapshotControls } from '../lib/document.js'
 
 const headers = (entries = {}) => ({ get: (name) => entries[name.toLowerCase()] ?? null })
 
@@ -129,6 +130,25 @@ test('truncateChars reports the cut', () => {
   assert.deepEqual(truncateChars('abcde', 4), { text: 'abcd', truncated: true })
 })
 
+test('truncateChars and title normalization never split surrogate pairs', () => {
+  const cut = truncateChars('a📘b', 2)
+  assert.equal(cut.text, 'a')
+  assert.equal(cut.truncated, true)
+  assert.equal(cut.text.isWellFormed(), true)
+  const title = parseHtmlDocument(`<title>${'📘'.repeat(101)}</title>`, 'https://fixture.invalid/').title
+  assert.equal(title.isWellFormed(), true)
+  assert.ok(title.length <= 200)
+})
+
+test('redactDisplayUrl hides bracketed, camelCase, credential and fragment values', () => {
+  assert.equal(redactDisplayUrl('https://x.test/?token[]=SECRET'), 'https://x.test/?token[]=[redacted]')
+  assert.equal(redactDisplayUrl('https://x.test/?auth[token]=SECRET'), 'https://x.test/?auth[token]=[redacted]')
+  assert.equal(redactDisplayUrl('https://x.test/?accessToken=SECRET'), 'https://x.test/?accessToken=[redacted]')
+  assert.equal(redactDisplayUrl('https://alice:SECRET@x.test/path'), 'https://[redacted]@x.test/path')
+  assert.equal(redactDisplayUrl('https://x.test/#access_token=SECRET'), 'https://x.test/#access_token=[redacted]')
+  assert.equal(redactDisplayUrl('https://x.test/?author=alice&q=hello'), 'https://x.test/?author=alice&q=hello')
+})
+
 test('visibleTextLength ignores scripts, styles and markup', () => {
   const html = '<html><head><style>body{x:1}</style><script>var a = 1</script></head>'
     + '<body><!-- hidden --><h1>Hello</h1><p>world</p></body></html>'
@@ -170,6 +190,17 @@ test('looksLikeChallenge ignores challenge words inside scripts and reports mark
   const evidence = challengeEvidence(200, headers(), '<html><title>Just a moment...</title><body>checking your browser</body></html>')
   assert.deepEqual(evidence, { kind: 'marker', marker: 'just a moment' })
   assert.equal(challengeEvidence(403, headers({ 'cf-mitigated': 'challenge' }), '<h1>blocked</h1>')?.kind, 'header')
+})
+
+test('challenge evidence ignores embedded CAPTCHA widgets and generic words on normal pages', () => {
+  const login = '<html><head><title>Sign in</title><script src="https://js.hcaptcha.com/1/api.js"></script></head>'
+    + '<body><h1>Sign in</h1><form><input name="email"><button>Continue</button></form></body></html>'
+  assert.equal(looksLikeChallenge(200, headers(), login), false)
+  const contact = '<html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></head>'
+    + '<body><h1>Contact us</h1><form><textarea></textarea><button>Send</button></form></body></html>'
+  assert.equal(looksLikeChallenge(200, headers(), contact), false)
+  assert.equal(looksLikeChallenge(200, headers(), '<html><body>Short article about CAPTCHA history.</body></html>'), false)
+  assert.equal(looksLikeChallenge(403, headers(), '<html><body>CAPTCHA required</body></html>'), true)
 })
 
 test('escalationReason stays quiet for ordinary pages and text', () => {
@@ -377,6 +408,14 @@ test('analyzeContent ignores headings inside fenced code blocks', () => {
   const markdown = '# Real\n\n```bash\n# not a heading\necho hi\n```\n\n~~~\n# also not\n~~~\n## Second'
   const { headings } = analyzeContent(markdown)
   assert.deepEqual(headings.map(h => [h.level, h.text, h.line]), [[1, 'Real', 1], [2, 'Second', 11]])
+})
+
+test('HTML depth scan keeps offsets after characters whose lowercase changes length', () => {
+  const html = '<html><body><p>İ</p>' + '<p>ok</p>'.repeat(600) + '</body></html>'
+  assert.equal(exceedsConversionDepth(html), false)
+  const parsed = parseHtmlDocument(html, 'https://fixture.invalid/')
+  assert.match(parsed.markdown, /ok/)
+  assert.doesNotMatch(parsed.markdown, /HTML content omitted/)
 })
 
 test('reference tables keep one searchable row per example, not a blob of HTML', () => {
@@ -850,4 +889,26 @@ test('extractControlsInPage keeps stable non-reused refs and reports select labe
     if (previousRefs === undefined) delete globalThis.__dshWebRunControlRefs
     else globalThis.__dshWebRunControlRefs = previousRefs
   }
+})
+
+test('ARIA menu/switch roles and contenteditable are addressable controls', async () => {
+  const document = domino.createDocument(
+    '<div role="menuitem" tabindex="0">Save</div>'
+    + '<div role="switch" tabindex="0">Dark</div>'
+    + '<div contenteditable="plaintext-only">Note</div>'
+    + '<button title="Close dialog">Submit</button>'
+    + '<a href="/x" title="Go home">Home</a>'
+    + '<input type="submit" value="Send" title="Submit form">',
+  )
+  const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
+  const page = { evaluate: (fn, arg) => runInContext(`(${fn})`, realm)(arg) }
+  const snapshot = await snapshotControls(page, 20)
+  const labels = snapshot.controls.map(control => control.label)
+  for (const expected of ['Save', 'Dark', 'Note', 'Submit', 'Home', 'Send']) {
+    assert.ok(labels.includes(expected), `missing ${expected} in ${labels.join(', ')}`)
+  }
+  assert.ok(!labels.includes('Close dialog'))
+  const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  assert.equal(inspect({ label: 'Save', action: 'click' }).found, true)
+  assert.equal(inspect({ label: 'Note', action: 'type' }).found, true)
 })

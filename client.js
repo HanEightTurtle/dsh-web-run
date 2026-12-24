@@ -421,6 +421,7 @@ window.__ModuleLoader__.load({
 
     function FieldControl({ field, value, disabled, tr, onChange, action, feedback }) {
       const label = tr('field_' + field.key)
+      const inputId = 'dsh-web-run-field-' + field.key
       const hintKey = 'hint_' + field.key
       const hint = tr(hintKey)
       const hintNode = hint === hintKey ? null : h('p', { style: styles.hint }, hint)
@@ -442,13 +443,14 @@ window.__ModuleLoader__.load({
         const optionKey = 'opt_' + (field.pseudo === true ? field.key : field.key)
         const selectStyle = action === undefined ? styles.input : styles.inlineInput
         const selectNode = h('select', {
+          id: inputId,
           style: disabled ? disabledLook(selectStyle) : selectStyle,
           value: value ?? '',
           disabled,
           onChange: event => onChange(event.target.value),
         }, field.options.map(option => h('option', { key: option, value: option }, tr(optionKey + '_' + option))))
         return h('div', { style: styles.field },
-          h('label', { style: styles.label }, label),
+          h('label', { style: styles.label, htmlFor: inputId }, label),
           action === undefined ? selectNode : h('div', { style: styles.inputRow }, selectNode, action),
           feedback ?? null,
           hintNode,
@@ -456,8 +458,9 @@ window.__ModuleLoader__.load({
       }
       if (field.type === 'json') {
         return h('div', { style: styles.field },
-          h('label', { style: styles.label }, label),
+          h('label', { style: styles.label, htmlFor: inputId }, label),
           h('textarea', {
+            id: inputId,
             style: disabled ? disabledLook(styles.textarea) : styles.textarea,
             rows: 4,
             value: value ?? '',
@@ -470,6 +473,7 @@ window.__ModuleLoader__.load({
       }
       const inputStyle = action === undefined ? styles.input : styles.inlineInput
       const inputNode = h('input', {
+        id: inputId,
         style: disabled ? disabledLook(inputStyle) : inputStyle,
         type: 'text',
         inputMode: field.type === 'number' ? 'numeric' : undefined,
@@ -479,7 +483,7 @@ window.__ModuleLoader__.load({
         onChange: event => onChange(event.target.value),
       })
       return h('div', { style: styles.field },
-        h('label', { style: styles.label }, label),
+        h('label', { style: styles.label, htmlFor: inputId }, label),
         action === undefined ? inputNode : h('div', { style: styles.inputRow }, inputNode, action),
         feedback ?? null,
         hintNode,

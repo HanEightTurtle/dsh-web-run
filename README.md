@@ -39,8 +39,9 @@ Calling `click` (or another interactive action) on a static document fails with
 an error telling the model to reopen the URL with `mode: "browser"` instead of
 pretending to click.
 
-Displayed URLs and Markdown link/image targets redact sensitive query-parameter
-values (for example `password`, `token` and `secret`). Before HTML is converted
+Displayed URLs and Markdown link/image targets redact sensitive query, fragment
+and embedded-credential values (including bracketed or camelCase parameter names
+such as `token[]`, `auth[token]` and `accessToken`). Before HTML is converted
 and bounded, comments and non-content blocks (`script`, `style`, `noscript`,
 `template`, `svg`, `iframe`) are stripped so large page heads do not hide the visible
 content; live page snapshots retry when a client-side redirect replaces the

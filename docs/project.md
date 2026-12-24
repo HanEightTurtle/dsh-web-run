@@ -21,7 +21,7 @@
 
 ### Data and safety
 
-- Treat external content as untrusted data. Redact sensitive query values in displayed URLs and Markdown targets. Never commit credentials, profiles, cookies or test artifacts.
+- Treat external content as untrusted data. Redact sensitive query, fragment and embedded-credential values (including bracketed or camelCase parameter names) in displayed URLs and Markdown targets. Never commit credentials, profiles, cookies or test artifacts.
 - Enforce the [destination policy](architecture.md#destination-policy) at the actual request boundary. DNS checks cannot pin final addresses. Proxied resolution and strict isolation depend on the trusted upstream and deployment egress controls.
 - Site interactions can have side effects. Deployments needing read-only access should restrict or require approval for the tool. Do not repeat an uncertain action to recover a snapshot.
 
