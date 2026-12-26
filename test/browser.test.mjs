@@ -14,8 +14,9 @@ import { existsSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
-import { Config } from '../index.js'
-import { BrowserTier, playwrightProxy, playwrightBypass, resolveEndpoint, findLocalExecutable, localExecutables, sanitizeDiagnostic, resolveUserDataDir } from '../lib/browser.js'
+import { Config, WebRunRuntime } from '../index.js'
+import { BrowserTier, playwrightProxy, playwrightBypass, resolveEndpoint, findLocalExecutable, localExecutables, resolveUserDataDir } from '../lib/browser.js'
+import { sanitizeDiagnostic } from '../lib/fetch-utils.js'
 import { BRIDGE_ERROR_HEADER, startProxyBridge } from '../lib/proxy-bridge.js'
 import { snapshotControls } from '../lib/document.js'
 import { offlineBrowser, recordsUrl } from './browser-sample.mjs'
@@ -775,6 +776,7 @@ test('endpoint ordinary page rejects context overrides that the existing context
       driver: async () => fake.module,
       endpoint: async (current) => current.browserEndpoint,
     })
+    await assert.rejects(tier.probe(), pattern)
     const outcome = await openAndClose(tier)
     assert.equal(outcome.ok, false)
     assert.match(outcome.reason, pattern)
@@ -1087,10 +1089,32 @@ test('cancelling openLive while the browser launches closes the late browser', a
   assert.equal(outcome.ok, false)
   release.resolve()
   await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(tier.browserPromise, undefined, 'the cancelled launch must not stay cached')
+  assert.equal(tier.connection, undefined, 'the cancelled launch must not stay cached')
+  assert.equal(tier.consecutiveOpenFailures, 0)
   assert.equal(fake.record.closed, 1, 'the late browser must be closed')
   assert.equal(tier.activeRenders, 0)
   await tier.dispose()
+})
+
+test('cancelling the first launch waiter does not abort the other open or count a failure', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const fake = fakeDriver({ beforeConnect() { entered.resolve(); return release.promise } })
+  const tier = new BrowserTier(ctx, Config({ browserEndpoint: 'http://browser.local:3000' }), {
+    driver: async () => fake.module,
+  })
+  t.after(() => tier.dispose())
+  const controller = new AbortController()
+  const first = openAndClose(tier, 'https://example.test/first', controller.signal)
+  await entered.promise
+  const second = openAndClose(tier, 'https://example.test/second')
+  await setImmediate()
+  controller.abort()
+  assert.equal((await first).ok, false)
+  release.resolve()
+  assert.equal((await second).ok, true)
+  assert.equal(fake.record.cdpCalls.length, 1)
+  assert.equal(tier.consecutiveOpenFailures, 0)
+  assert.equal(tier.activeRenders, 0)
 })
 
 test('cancelling one waiter during shared context creation leaves it for other callers', async () => {
@@ -1220,7 +1244,7 @@ test('local persistent probe uses a temporary profile outside the configured dir
   await tier.dispose()
 })
 
-test('endpoint probe does not fail on existing-context overrides it cannot apply', async () => {
+test('endpoint probe ignores the explicit HTTP proxy in ordinary mode', async () => {
   const fake = fakeDriver({ withDefaultContext: true })
   const tier = new BrowserTier(ctx, Config({
     browserEndpoint: 'http://browser.local:3000',
@@ -1547,6 +1571,7 @@ test('resolveEndpoint uses config or environment only, without probing local por
     assert.equal(await resolveEndpoint(baseConfig), 'ws://env:3000/playwright')
     delete process.env.DSH_BROWSER_ENDPOINT
     assert.equal(await resolveEndpoint(baseConfig), undefined)
+    await assert.rejects(resolveEndpoint({ ...baseConfig, browserSource: 'endpoint' }), /requires browserEndpoint/)
   } finally {
     if (previous === undefined) delete process.env.DSH_BROWSER_ENDPOINT
     else process.env.DSH_BROWSER_ENDPOINT = previous
@@ -2031,6 +2056,35 @@ test('browser concurrency limit queues extra opens and releases on completion', 
   assert.equal(tier.activeRenders, 0)
   assert.equal(tier.liveSessions.size, 0)
   assert.equal(fake.record.pagesClosed, 2)
+})
+
+test('the first snapshot holds the last slot until publication or failure', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const fake = fakeDriver()
+  const config = Config({ maxBrowserConcurrency: 1, browserEndpoint: 'http://browser.local:3000' })
+  const browser = new BrowserTier(ctx, config, { driver: async () => fake.module })
+  const runtime = new WebRunRuntime(ctx, config, { browser })
+  t.after(() => runtime.dispose())
+  const snapshot = runtime.snapshotLiveDocument.bind(runtime)
+  runtime.snapshotLiveDocument = async (...args) => {
+    entered.resolve()
+    await release.promise
+    return snapshot(...args)
+  }
+  const open = () => runtime.execute({}, { action: 'open', mode: 'browser', url: 'https://192.0.2.1/' })
+  const first = open()
+  await entered.promise
+  const second = open()
+  await setImmediate()
+  assert.equal(fake.record.pagesOpened, 1)
+  assert.equal(browser.renderWaiters.length, 1)
+  release.resolve()
+  await Promise.all([first, second])
+  assert.equal(browser.activeRenders, 0)
+  runtime.snapshotLiveDocument = async () => { throw new Error('snapshot failed') }
+  await assert.rejects(open(), /snapshot failed/)
+  assert.equal(browser.activeRenders, 0)
+  assert.equal(browser.liveSessions.size, 2)
 })
 
 test('browser idle timeout closes the shared connection', async () => {

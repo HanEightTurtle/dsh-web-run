@@ -53,7 +53,10 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
         </button>
         <button style="position:absolute;left:-9999px">Away</button>
         <div style="height:200vh"></div>
-        <button id="details" onclick="document.querySelector('h1').textContent='Below clicked'">Below</button>`)
+        <button id="details" onclick="document.querySelector('h1').textContent='Below clicked'">Below</button>
+        <button disabled><img alt="Save" src="data:,"></button><button>Save as copy</button>
+        <label id="city">City<select aria-labelledby="city"><option value="">Pick</option>
+          <option value="sea">Seattle</option><option value="oak">Oakland</option></select></label>`)
     } else {
       response.writeHead(404).end()
     }
@@ -66,7 +69,7 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   })
   const origin = `http://${host}:${server.address().port}`
   const runtimeFor = (proxy = '', isolated = false) => {
-    const config = Config({ browserEndpoint: endpoint, proxy, isolated, waitUntil: 'networkidle', requestTimeoutMs: 30_000, browserTimeoutMs: 20_000, actionSettleMs: 80, allowPrivateAddresses: true })
+    const config = Config({ browserEndpoint: endpoint, proxy, isolated, waitUntil: 'networkidle', requestTimeoutMs: 30_000, browserTimeoutMs: 20_000, actionSettleMs: 80, allowPrivateAddresses: true, maxControls: 5 })
     const runtime = new WebRunRuntime({}, config)
     t.after(() => runtime.dispose())
     return runtime
@@ -102,6 +105,39 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   const scrolled = await runtime.execute(undefined, { action: 'scroll', doc_id: interactiveId, direction: 'down', amount: 10 })
   assert.match(scrolled, /Action scroll completed/)
   assert.match(scrolled, /Scroll position:/)
+
+  const act = args => runtime.execute(undefined, { doc_id: interactiveId, ...args })
+  assert.doesNotMatch(interactive, /\[\d+\] select /)
+  await assert.rejects(act({ action: 'click', label: 'Save' }), /is disabled/)
+  await assert.rejects(act({ action: 'select', label: 'Seattle', text: 'Oakland' }), /no visible select/)
+  const page = runtime.anonymous.docs.get(interactiveId).live.page
+  // Change the page at the two exact dispatch boundaries, without timing sleeps.
+  const check = runtime.assertLocatorActionable.bind(runtime)
+  t.mock.method(runtime, 'assertLocatorActionable', async (target, action, ...args) => {
+    await check(target, action, ...args)
+    if (action === 'select') {
+      const select = target.selectOption.bind(target)
+      t.mock.method(target, 'selectOption', async (...params) => {
+        await page.evaluate(() => {
+          const options = document.querySelector('select').options
+          options[1].before(options[2])
+        })
+        return select(...params)
+      })
+    } else {
+      await page.evaluate(() => {
+        const original = document.querySelector('#details')
+        original.replaceWith(original.cloneNode(true))
+        document.querySelector('h1').textContent = 'Not clicked'
+      })
+    }
+  })
+  const selected = await act({ action: 'select', label: 'City', text: 'Seattle' })
+  assert.match(selected, /Selected: "Seattle" \(value "sea"\)/)
+  assert.doesNotMatch(selected, /Controls: unchanged/)
+  assert.equal(await page.locator('select').inputValue(), 'sea')
+  await assert.rejects(act({ action: 'click', ref: 5 }), /not attached|detached/i)
+  assert.equal(await page.locator('h1').textContent(), 'Not clicked')
 
   const proxied = await runtimeFor(origin, true).execute(undefined, { action: 'open', url: proxyOrigin + '/spa', mode: 'auto' })
   assert.match(proxied, /Rendered by JS/)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { test } from 'node:test'
 import { Config, validateConfig, validateProxy } from '../index.js'
+import { BrowserTier } from '../lib/browser.js'
 import { RPC_PATH, registerSettingsRoute } from '../lib/settings-rpc.js'
 import { testProxyConnectivity } from '../lib/proxy-test.js'
 
@@ -25,26 +26,30 @@ function tcpFixture(t, handler) {
   })
 }
 
-function settingsHandler() {
-  let handler
+function settingsFixture(raw = {}, resolve = Config) {
+  const options = { id: 'web-run', name: 'dsh-web-run' }
+  const fixture = { raw, inherited: {}, entry: { options, fiber: { effectiveConfig: resolve(raw) } } }
   const ctx = {
-    logger: { warn() {}, debug() {} },
     inject(services, callback) {
       callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
+        effect(factory) { fixture.dispose = factory() },
+        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); fixture.handler = fn } } },
+        webServer: { register() { assert.fail('expected Connection RPC only') } },
         configEditor: {
-          entries: () => [],
-          configuration: () => [],
-          documentPath: 'profile-patch',
-          edit: async () => {},
+          entries: () => [fixture.entry],
+          async edit(entry, change) {
+            assert.equal(entry, fixture.entry)
+            const next = change(structuredClone(fixture.raw), fixture.inherited)
+            fixture.entry = { options, fiber: { effectiveConfig: resolve(next) } }
+            fixture.raw = next
+          },
         },
       })
     },
   }
-  registerSettingsRoute(ctx, { config: Config({}), Config, validateConfig, validateProxy })
-  assert.equal(typeof handler, 'function')
-  return handler
+  registerSettingsRoute(ctx, { config: fixture.entry.fiber.effectiveConfig, Config, validateConfig, validateProxy })
+  assert.equal(typeof fixture.handler, 'function')
+  return fixture
 }
 
 const owner = { principal: { kind: 'owner' } }
@@ -84,7 +89,7 @@ test('testProxyConnectivity rejects non-HTTP(S) proxy schemes', async () => {
 
 test('testProxy RPC checks the candidate proxy from the Host process', async (t) => {
   const port = await tcpFixture(t)
-  const handler = settingsHandler()
+  const { handler } = settingsFixture()
   const result = await handler('testProxy', { proxy: `http://127.0.0.1:${port}` }, undefined, owner)
   assert.equal(result.ok, true)
   assert.equal(result.value.reachable, true)
@@ -93,7 +98,7 @@ test('testProxy RPC checks the candidate proxy from the Host process', async (t)
 })
 
 test('testProxy RPC validates proxy strings and requires owner admission', async () => {
-  const handler = settingsHandler()
+  const { handler } = settingsFixture()
   const empty = await handler('testProxy', { proxy: '   ' }, undefined, owner)
   assert.equal(empty.ok, false)
   assert.equal(empty.error.code, 'bad-request')
@@ -121,7 +126,7 @@ test('testProxy RPC validates proxy strings and requires owner admission', async
 
 
 test('testBrowser RPC validates its candidate config before launching anything', async () => {
-  const handler = settingsHandler()
+  const { handler } = settingsFixture()
   const missing = await handler('testBrowser', {}, undefined, owner)
   assert.equal(missing.ok, false)
   assert.equal(missing.error.code, 'bad-request')
@@ -133,138 +138,82 @@ test('testBrowser RPC validates its candidate config before launching anything',
   assert.equal(denied.error.code, 'forbidden')
 })
 
-test('settings route uses only the Connection RPC channel', () => {
-  let webRouteRegistrations = 0
+test('disposing settings cancels both pending browser tests and releases their tiers', async t => {
+  const fixture = settingsFixture()
+  const gate = Promise.withResolvers()
+  const probes = []
+  t.mock.method(BrowserTier.prototype, 'probe', async function (signal) {
+    probes.push({ tier: this, signal })
+    await gate.promise
+    signal.throwIfAborted()
+  })
+  const probe = signal => fixture.handler('testBrowser', { config: {} }, signal, owner)
+  const calls = [probe(), probe(new AbortController().signal)]
+  const busy = await probe()
+  assert.equal(busy.error.code, 'busy')
+  fixture.dispose()
+  gate.resolve()
+  for (const result of await Promise.all(calls)) assert.equal(result.value.ok, false)
+  assert.equal(probes.length, 2)
+  for (const { tier, signal } of probes) {
+    assert.equal(signal.aborted, true)
+    assert.equal(tier.disposed, true)
+  }
+})
+
+test('settings route never falls back to direct HTTP when RPC is missing', () => {
   const ctx = {
-    logger: { warn() {}, debug() {} },
     inject(services, callback) {
       callback({
         connection: { rpc: {} },
-        webServer: { register() { webRouteRegistrations += 1; return () => {} } },
-        configEditor: {
-          entries: () => [],
-          configuration: () => [],
-          documentPath: 'profile-patch',
-          edit: async () => {},
-        },
+        webServer: { register() { assert.fail('expected Connection RPC only') } },
+        configEditor: {},
       })
     },
   }
   registerSettingsRoute(ctx, { config: Config({}), Config, validateConfig, validateProxy })
-  assert.equal(webRouteRegistrations, 0)
-
-  let fallbackRoute = 0
-  let registered
-  const withRpc = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); registered = fn; return async () => {} } } },
-        webServer: { register() { fallbackRoute += 1; return () => {} } },
-        configEditor: { entries: () => [], configuration: () => [], documentPath: 'profile-patch', edit: async () => {} },
-      })
-    },
-  }
-  registerSettingsRoute(withRpc, { config: Config({}), Config, validateConfig, validateProxy })
-  assert.equal(typeof registered, 'function')
-  assert.equal(fallbackRoute, 0)
 })
 
-
-test('settings load and save the profile row through the config editor', async () => {
+test('settings save changes the complete current row without restoring shadowed fields', async () => {
   const endpoint = 'http://127.0.0.1:9222'
-  let handler
-  let written
-  const edit = async (_entry, change) => {
-    written = change({}, { browserEndpoint: endpoint })
-  }
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
-          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: { browserEndpoint: endpoint }, override: {} }],
-          documentPath: 'profile-patch',
-          edit,
-        },
-      })
-    },
-  }
-  registerSettingsRoute(ctx, { config: Config({ browserEndpoint: endpoint }), Config, validateConfig, validateProxy })
+  const fixture = settingsFixture({ browserEndpoint: endpoint, maxDocuments: 8 })
+  fixture.inherited = { isolated: true }
+  const { handler } = fixture
   const loaded = await handler('load', {}, undefined, owner)
   assert.equal(loaded.ok, true)
   assert.equal(loaded.value.config.browserEndpoint, endpoint)
+  assert.equal(loaded.value.config.isolated, false)
 
   const saved = await handler('save', { config: { ...loaded.value.config, maxDocuments: 9 }, changes: ['maxDocuments'] }, undefined, owner)
   assert.equal(saved.ok, true)
   assert.equal(saved.value.config.browserEndpoint, endpoint)
-  assert.equal(written.browserEndpoint, endpoint)
-  assert.equal(written.maxDocuments, 9)
+  assert.equal(saved.value.config.isolated, false)
+  assert.deepEqual(fixture.raw, { browserEndpoint: endpoint, maxDocuments: 9 })
 })
 
 test('settings save preserves raw !!js expressions for fields the user did not change', async () => {
   const expression = { __jsExpr: '`http://user:${process.env.PROXY_PASS}@proxy:8080`' }
-  let handler
-  let written
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
-          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: {}, override: { proxy: expression } }],
-          documentPath: 'profile-patch',
-          edit: async (_entry, change) => {
-            written = change({ proxy: expression, maxDocuments: 4 }, {})
-          },
-        },
-      })
-    },
-  }
-  const evaluated = Config({ proxy: 'http://user:REAL_SECRET@proxy:8080', maxDocuments: 4 })
-  registerSettingsRoute(ctx, { config: evaluated, Config, validateConfig, validateProxy })
+  let proxy = 'http://user:INITIAL@proxy:8080'
+  const fixture = settingsFixture({ proxy: expression, maxDocuments: 4 }, raw => Config({ ...raw, proxy }))
+  const { handler } = fixture
   const loaded = await handler('load', {}, undefined, owner)
-  assert.equal(loaded.value.config.proxy, 'http://user:REAL_SECRET@proxy:8080')
+  assert.equal(loaded.value.config.proxy, proxy)
 
+  proxy = 'http://user:RELOADED@proxy:8080'
   const saved = await handler('save', {
     config: { ...loaded.value.config, maxDocuments: 9 },
     changes: ['maxDocuments'],
   }, undefined, owner)
   assert.equal(saved.ok, true)
-  assert.deepEqual(written.proxy, expression)
-  assert.equal(written.maxDocuments, 9)
-  assert.ok(!JSON.stringify(written).includes('REAL_SECRET'))
-  assert.equal(saved.value.config.proxy, 'http://user:REAL_SECRET@proxy:8080')
+  assert.deepEqual(fixture.raw, { proxy: expression, maxDocuments: 9 })
+  assert.equal(saved.value.config.proxy, proxy)
   assert.equal(saved.value.config.maxDocuments, 9)
 })
 
 test('settings save returns the merged persisted config when another page saved concurrently', async () => {
-  let handler
-  let row = { isolated: false, maxDocuments: 8, browserSource: 'auto' }
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
-          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: {}, override: { ...row } }],
-          documentPath: 'profile-patch',
-          edit: async (_entry, change) => {
-            row = change(row, {})
-          },
-        },
-      })
-    },
-  }
-  const stale = Config(row)
-  registerSettingsRoute(ctx, { config: stale, Config, validateConfig, validateProxy })
+  const fixture = settingsFixture({ isolated: false, maxDocuments: 8, browserSource: 'auto' })
+  const { handler } = fixture
+  const stale = fixture.entry.fiber.effectiveConfig
 
   const first = await handler('save', {
     config: { ...stale, isolated: true },
@@ -278,51 +227,63 @@ test('settings save returns the merged persisted config when another page saved 
     changes: ['maxDocuments'],
   }, undefined, owner)
   assert.equal(second.ok, true)
-  assert.equal(row.isolated, true)
-  assert.equal(row.maxDocuments, 9)
+  assert.equal(fixture.raw.isolated, true)
+  assert.equal(fixture.raw.maxDocuments, 9)
   assert.equal(second.value.config.isolated, true)
   assert.equal(second.value.config.maxDocuments, 9)
 })
 
-test('settings save prefers the reloaded entry effective config when the loader exposes it', async () => {
-  let handler
-  const entry = { options: { id: 'web-run', name: 'dsh-web-run' }, fiber: { effectiveConfig: Config({ isolated: false, maxDocuments: 8 }) } }
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [entry],
-          configuration: () => [{ entry, inherited: {}, override: {} }],
-          documentPath: 'profile-patch',
-          edit: async () => {
-            entry.fiber.effectiveConfig = Config({ isolated: true, maxDocuments: 9 })
-          },
-        },
-      })
-    },
-  }
-  const initial = Config({ isolated: false, maxDocuments: 8 })
-  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
-  const saved = await handler('save', {
-    config: { ...initial, maxDocuments: 9 },
-    changes: ['maxDocuments'],
-  }, undefined, owner)
-  assert.equal(saved.ok, true)
-  assert.equal(saved.value.config.isolated, true)
-  assert.equal(saved.value.config.maxDocuments, 9)
+test('settings save reports an unavailable reloaded config instead of echoing the draft', async () => {
+  const { handler } = settingsFixture({}, raw => raw.maxDocuments === 9 ? undefined : Config(raw))
+  const saved = await handler('save', { config: { maxDocuments: 9 }, changes: ['maxDocuments'] }, undefined, owner)
+  assert.equal(saved.error.code, 'no-entry')
+})
+
+test('endpoint saves check the current row and environment, not another tab’s stale draft', async t => {
+  const original = process.env.DSH_BROWSER_ENDPOINT
+  t.after(() => {
+    if (original === undefined) delete process.env.DSH_BROWSER_ENDPOINT
+    else process.env.DSH_BROWSER_ENDPOINT = original
+  })
+  delete process.env.DSH_BROWSER_ENDPOINT
+  const fixture = settingsFixture()
+  const save = (config, ...changes) => fixture.handler('save', { config, changes }, undefined, owner)
+  const endpoint = 'ws://browser.test/playwright'
+  const switchSource = () => save({ browserSource: 'endpoint', browserEndpoint: endpoint }, 'browserSource')
+  const missing = await switchSource()
+  assert.equal(missing.error.code, 'bad-request')
+  assert.match(missing.error.message, /requires browserEndpoint or DSH_BROWSER_ENDPOINT/)
+  assert.deepEqual(fixture.raw, {})
+
+  process.env.DSH_BROWSER_ENDPOINT = 'invalid'
+  assert.equal((await switchSource()).error.code, 'bad-request')
+  process.env.DSH_BROWSER_ENDPOINT = endpoint
+  assert.equal((await switchSource()).ok, true)
+  assert.deepEqual(fixture.raw, { browserSource: 'endpoint' })
+
+  delete process.env.DSH_BROWSER_ENDPOINT
+  assert.equal((await save({ maxDocuments: 3 }, 'maxDocuments')).ok, true)
+  assert.equal((await save({ browserEndpoint: endpoint }, 'browserEndpoint')).ok, true)
+  const cleared = await save({ browserSource: 'local', browserEndpoint: '' }, 'browserEndpoint')
+  assert.equal(cleared.error.code, 'bad-request')
+  assert.deepEqual(fixture.raw, { browserSource: 'endpoint', maxDocuments: 3, browserEndpoint: endpoint })
 })
 
 test('settings save rejects a missing changes list instead of literalizing the whole config', async () => {
-  const handler = settingsHandler()
+  const fixture = settingsFixture({ maxDocuments: 9 })
+  const { handler } = fixture
   const missing = await handler('save', { config: Config({}) }, undefined, owner)
   assert.equal(missing.ok, false)
   assert.equal(missing.error.code, 'bad-request')
-  const unknown = await handler('save', { config: Config({}), changes: ['notAField'] }, undefined, owner)
-  assert.equal(unknown.ok, false)
-  assert.equal(unknown.error.code, 'bad-request')
+  for (const candidate of [
+    { config: { notAField: true }, changes: ['notAField'] },
+    { config: {}, changes: ['maxDocuments'] },
+    { config: { maxDocuments: 0 }, changes: ['maxDocuments'] },
+  ]) {
+    const result = await handler('save', candidate, undefined, owner)
+    assert.equal(result.error.code, 'bad-request')
+  }
+  assert.deepEqual(fixture.raw, { maxDocuments: 9 })
 })
 
 test('settings keep source fields when switching and reject invalid endpoints or SOCKS proxies', async () => {
@@ -341,7 +302,7 @@ test('settings keep source fields when switching and reject invalid endpoints or
   assert.throws(() => validateConfig(Config({ launchOptions: { timeout: -1 } })), /launchOptions.timeout/)
   assert.throws(() => validateConfig({ ...Config({}), isolated: 'yes' }), /isolated must be a boolean/)
   assert.throws(() => validateConfig({ ...Config({}), userDataDir: 5 }), /userDataDir must be a string/)
-  const handler = settingsHandler()
+  const { handler } = settingsFixture()
   const socks = await handler('testProxy', { proxy: 'socks5h://127.0.0.1:1080' }, undefined, owner)
   assert.equal(socks.ok, false)
   assert.match(socks.error.message, /SOCKS proxies are not supported/)
@@ -349,75 +310,28 @@ test('settings keep source fields when switching and reject invalid endpoints or
 
 test('settings save keeps the other source fields when browserSource changes', async () => {
   const endpoint = 'ws://127.0.0.1:3000/chromium/playwright'
-  let handler
-  let written
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
-          configuration: () => [{
-            entry: { options: { id: 'web-run' } },
-            inherited: { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
-            override: {},
-          }],
-          documentPath: 'profile-patch',
-          edit: async (_entry, change) => {
-            written = change(
-              written ?? { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
-              { browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' },
-            )
-          },
-        },
-      })
-    },
-  }
-  const initial = Config({ browserSource: 'auto', autoTarget: 'endpoint', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' })
-  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
-  const config = { ...initial, browserSource: 'local', autoTarget: 'local' }
+  const fixture = settingsFixture({ browserSource: 'auto', browserEndpoint: endpoint, chromeExecutablePath: '/usr/bin/chromium' })
+  const { handler } = fixture
+  const config = { browserSource: 'local', autoTarget: 'local' }
   const saved = await handler('save', { config, changes: ['browserSource', 'autoTarget'] }, undefined, owner)
   assert.equal(saved.ok, true)
   assert.equal(saved.value.config.browserSource, 'local')
   assert.equal(saved.value.config.autoTarget, 'local')
   assert.equal(saved.value.config.browserEndpoint, endpoint)
   assert.equal(saved.value.config.chromeExecutablePath, '/usr/bin/chromium')
-  assert.equal(written.browserEndpoint, endpoint)
-  assert.equal(written.chromeExecutablePath, '/usr/bin/chromium')
+  assert.equal(fixture.raw.browserEndpoint, endpoint)
+  assert.equal(fixture.raw.chromeExecutablePath, '/usr/bin/chromium')
   const automatic = await handler('save', { config: { browserSource: 'auto' }, changes: ['browserSource'] }, undefined, owner)
   assert.equal(automatic.ok, true)
   assert.equal(automatic.value.config.browserSource, 'auto')
   assert.equal(automatic.value.config.autoTarget, 'endpoint')
-  assert.equal(written.browserEndpoint, endpoint)
-  assert.equal(written.autoTarget, 'endpoint')
+  assert.equal(fixture.raw.browserEndpoint, endpoint)
+  assert.equal(fixture.raw.autoTarget, 'endpoint')
 })
 
 test('settings save preserves stored isolated and userDataDir fields across switches', async () => {
-  let handler
-  let written
-  let current = { userDataDir: '/data/profile', isolated: false, browserSource: 'local' }
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    inject(services, callback) {
-      callback({
-        connection: { rpc: { handle(path, fn) { assert.equal(path, RPC_PATH); handler = fn } } },
-        webServer: { register() { return () => {} } },
-        configEditor: {
-          entries: () => [{ options: { id: 'web-run', name: 'dsh-web-run' } }],
-          configuration: () => [{ entry: { options: { id: 'web-run' } }, inherited: current, override: {} }],
-          documentPath: 'profile-patch',
-          edit: async (_entry, change) => {
-            written = change(current, current)
-            current = written
-          },
-        },
-      })
-    },
-  }
-  const initial = Config(current)
-  registerSettingsRoute(ctx, { config: initial, Config, validateConfig, validateProxy })
+  const fixture = settingsFixture({ userDataDir: '/data/profile', isolated: false, browserSource: 'local' })
+  const { handler } = fixture
   const loaded = await handler('load', {}, undefined, owner)
   assert.equal(loaded.value.config.userDataDir, '/data/profile')
   assert.equal(loaded.value.config.isolated, false)
@@ -427,8 +341,8 @@ test('settings save preserves stored isolated and userDataDir fields across swit
     changes: ['isolated'],
   }, undefined, owner)
   assert.equal(saved.ok, true)
-  assert.equal(written.isolated, true)
-  assert.equal(written.userDataDir, '/data/profile')
+  assert.equal(fixture.raw.isolated, true)
+  assert.equal(fixture.raw.userDataDir, '/data/profile')
 
   const restored = await handler('save', {
     config: { ...loaded.value.config, isolated: false, userDataDir: '/data/other-profile' },
@@ -437,5 +351,5 @@ test('settings save preserves stored isolated and userDataDir fields across swit
   assert.equal(restored.ok, true)
   assert.equal(restored.value.config.isolated, false)
   assert.equal(restored.value.config.userDataDir, '/data/other-profile')
-  assert.equal(written.userDataDir, '/data/other-profile')
+  assert.equal(fixture.raw.userDataDir, '/data/other-profile')
 })

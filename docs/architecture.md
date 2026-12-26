@@ -54,10 +54,14 @@ architecture level:
   busy, fail the new open rather than interrupt a running operation.
 - `documentTtlMs` discards idle documents/pages; an internal timer actively
   closes expired pages across agents, and a new live open sweeps expired documents
-  before checking live capacity. `0` disables expiry.
+  before checking live capacity. A request deadline stops that sweep's wait for
+  cleanup, not the independent timer or a close already started. `0` disables expiry.
 - `maxLiveSessions` bounds live browser pages globally. When the cap is reached,
   opening another live page fails with an actionable message; use `close` or
   reuse an open document.
+- Concurrent opens share one browser launch. Cancelling one waiter leaves the
+  others connected. Only the last waiter can abandon a pending launch; that
+  cancellation does not count toward the connection-failure cooldown.
 - The shared browser connection stays open while any live page exists. When no
   render or live page remains, `browserIdleTimeoutMs` (`0` disables) closes the
   connection, a plugin-created shared endpoint context,
@@ -74,15 +78,20 @@ architecture level:
 - Ordinary pages are shared across documents, agents and sessions while the
   profile/shared context lives; a plugin-created endpoint context fallback is
   shared only for that browser connection and is not persisted across reconnects.
-- Concurrency is bounded by `maxBrowserConcurrency` (FIFO waiters) for browser
-  work, including live actions and outline refreshes; one `web_run` call mutates
-  its live page serially. Calls on the same document are serialized; a cancelled
-  action closes its live page and waits for the underlying operation to settle.
+- Each document queues actions, `outline`, stored reads and `close` in lookup
+  order. The queue protects the document from eviction before waiting for a
+  global browser slot, without blocking operations on other documents.
+- `maxBrowserConcurrency` bounds browser work (FIFO), from navigation through
+  hydration and publication of the initial snapshot, and during actions and
+  live outlines. Stored reads need no slot. Cancellation while waiting or at
+  slot handoff leaves the page untouched; after work starts, cancellation
+  closes the page and bounds the wait for outstanding driver calls.
   Defaults and validation ranges for these fields are listed in
   [modules/configuration.md](modules/configuration.md#configuration).
 - A snapshot advertises available targets; it does not authorize a later
   action. After resolving a ref (including node identity), selector or label,
-  the live action rechecks the current element. A failed preflight leaves the
+  the live action checks and dispatches on the same element handle, so a driver
+  retry cannot act on a replacement node. A failed preflight leaves the
   page open. A possible pointer target still goes through the driver's normal
   actionability checks. See [interaction and navigation](modules/actions-and-results.md#interaction-and-navigation).
 
@@ -158,7 +167,7 @@ navigates the browser:
 | Evidence | Result |
 | --- | --- |
 | Transport failure that is not DNS, refused/unreachable, or certificate failure | Live browser page |
-| DNS failure, refused/unreachable connection, certificate error, unsupported/missing media type, unsupported charset, or declared response size above the HTTP cap | Original error with a short diagnostic; raw transport details stay in `cause` and debug logs |
+| DNS failure, refused/unreachable connection, certificate error, unsupported/missing media type, unsupported charset, or declared response size above the HTTP cap | Short diagnostic; raw transport details stay in `cause`, not the tool result or debug log |
 | Caller cancellation or request deadline | `WEB_ABORTED` or `WEB_FETCH_TIMEOUT` |
 | Challenge response (`cf-mitigated: challenge`, error status with a challenge marker, or a 200/202 soft challenge page with a strong marker or localized phrase and little visible text) | Live browser page |
 | 2xx HTML below `minTextChars` with framework markup, a dynamic/module script, a non-analytics script and empty app mount, or at least two app scripts and only empty/loading text | Live browser page |

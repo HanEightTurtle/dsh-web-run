@@ -130,11 +130,14 @@ test('truncateChars reports the cut', () => {
   assert.deepEqual(truncateChars('abcde', 4), { text: 'abcd', truncated: true })
 })
 
-test('truncateChars and title normalization never split surrogate pairs', () => {
+test('text, HTML and title limits never split surrogate pairs', () => {
   const cut = truncateChars('a📘b', 2)
   assert.equal(cut.text, 'a')
   assert.equal(cut.truncated, true)
   assert.equal(cut.text.isWellFormed(), true)
+  for (const [cap, text] of [[8, '<p>Hello'], [9, '<p>Hello'], [10, '<p>Hello📘']]) {
+    assert.deepEqual(prepareHtmlForConversion('<p>Hello📘 world</p>', cap), { text, truncated: true })
+  }
   const title = parseHtmlDocument(`<title>${'📘'.repeat(101)}</title>`, 'https://fixture.invalid/').title
   assert.equal(title.isWellFormed(), true)
   assert.ok(title.length <= 200)
@@ -274,6 +277,17 @@ test('a short static page with one ordinary script does not escalate', () => {
   assert.equal(looksLikeShell(singleWithEmptyMount, 300), true)
 })
 
+test('empty mounts use both id and class regardless of attribute order', () => {
+  for (const [attrs, expected] of [
+    ['id="container" class="app"', true], ['class="app" id="container"', true],
+    ["class='outer' id=mount", true], ['id="container" data-class="app"', false],
+    ["id='container' title='example class=app'", false],
+  ]) {
+    const html = `<section ${attrs}></section><script src="/bundle.js"></script>`
+    assert.equal(looksLikeShell(html, 300), expected, attrs)
+    assert.equal(convertedShell({ kind: 'html', statusCode: 200, html }, { markdown: '' }, 300), expected, attrs)
+  }
+})
 
 test('validateFetchDestination fails closed on direct DNS errors but allows proxied resolution and explicit opt-in', async () => {
   await assert.rejects(
@@ -410,6 +424,27 @@ test('analyzeContent ignores headings inside fenced code blocks', () => {
   assert.deepEqual(headings.map(h => [h.level, h.text, h.line]), [[1, 'Real', 1], [2, 'Second', 11]])
 })
 
+test('heading names keep literal trailing hashes but not Markdown closing markers', () => {
+  const { headings } = parseHtmlDocument('<h1>C#</h1><h2>F#</h2>', 'https://fixture.invalid/')
+  assert.deepEqual(headings.map(h => h.text), ['C#', 'F#'])
+  assert.equal(analyzeContent('## C# ###').headings[0].text, 'C#')
+})
+
+test('preformatted text loses only the first HTML newline and preserves blank lines', () => {
+  const { lines } = parseHtmlDocument('<pre>\n\nstart</pre>', 'https://fixture.invalid/')
+  assert.deepEqual(lines, ['```', '', 'start', '```'])
+})
+
+test('indented backticks stay inside the generated fence without hiding later prose', () => {
+  const { lines, headings, codeBlocks } = parseHtmlDocument(
+    '<pre>example\n  ```\n   ````\n# comment</pre><h2>Next</h2><p>Use <strong>program</strong></p>',
+    'https://fixture.invalid/')
+  assert.equal(lines[0], '`````')
+  assert.deepEqual(codeBlocks, [{ start: 0, end: 5 }])
+  assert.deepEqual(headings.map(h => h.text), ['Next'])
+  assert.equal(lines.at(-1), 'Use **program**')
+})
+
 test('HTML depth scan keeps offsets after characters whose lowercase changes length', () => {
   const html = '<html><body><p>İ</p>' + '<p>ok</p>'.repeat(600) + '</body></html>'
   assert.equal(exceedsConversionDepth(html), false)
@@ -503,12 +538,7 @@ test('extractControlsInPage prefers visible interactive exact matches and fails 
   const colorSelect = make('select', {}, { innerText: '', labels: [{ innerText: 'Color' }] })
   const elements = [toggleLabel, checkbox, allLink, searchInput, searchButton, disabledButton, colorSelect]
   const document = {
-    querySelectorAll(selector) {
-      if (selector === '[data-dsh-web-run-label-target]') {
-        return elements.filter(element => element.hasAttribute('data-dsh-web-run-label-target'))
-      }
-      return elements
-    },
+    querySelectorAll() { return elements },
     getElementById(id) { return id === 'toggle-all' ? checkbox : null },
   }
   const window = {
@@ -519,30 +549,11 @@ test('extractControlsInPage prefers visible interactive exact matches and fails 
   globalThis.document = document
   globalThis.window = window
   try {
-    const linkResult = extractControlsInPage({ label: 'All', action: 'click' })
-    assert.equal(linkResult.found, true)
-    assert.equal(allLink.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(toggleLabel.getAttribute('data-dsh-web-run-label-target'), null)
-
-    const labelResult = extractControlsInPage({ label: 'Toggle All Input', action: 'click' })
-    assert.equal(labelResult.found, true)
-    assert.equal(checkbox.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(toggleLabel.getAttribute('data-dsh-web-run-label-target'), null)
-    assert.equal(allLink.getAttribute('data-dsh-web-run-label-target'), null)
-
-    const typeResult = extractControlsInPage({ label: 'Search', action: 'type' })
-    assert.equal(typeResult.found, true)
-    assert.equal(searchInput.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(searchButton.getAttribute('data-dsh-web-run-label-target'), null)
-
-    const clickResult = extractControlsInPage({ label: 'Search', action: 'click' })
-    assert.equal(clickResult.found, true)
-    assert.equal(searchButton.getAttribute('data-dsh-web-run-label-target'), '1')
-    assert.equal(searchInput.getAttribute('data-dsh-web-run-label-target'), null)
-
-    const selectResult = extractControlsInPage({ label: 'Color', action: 'select' })
-    assert.equal(selectResult.found, true)
-    assert.equal(colorSelect.getAttribute('data-dsh-web-run-label-target'), '1')
+    assert.equal(extractControlsInPage({ label: 'All', action: 'click' }), allLink)
+    assert.equal(extractControlsInPage({ label: 'Toggle All Input', action: 'click' }), checkbox)
+    assert.equal(extractControlsInPage({ label: 'Search', action: 'type' }), searchInput)
+    assert.equal(extractControlsInPage({ label: 'Search', action: 'click' }), searchButton)
+    assert.equal(extractControlsInPage({ label: 'Color', action: 'select' }), colorSelect)
     assert.equal(extractControlsInPage({ label: 'Search', action: 'select' }).found, false)
 
     const disabled = extractControlsInPage({ label: 'Go', action: 'click' })
@@ -550,11 +561,9 @@ test('extractControlsInPage prefers visible interactive exact matches and fails 
     const partial = make('button', {}, { innerText: 'Go to checkout' })
     elements.unshift(partial)
     assert.deepEqual(extractControlsInPage({ label: 'Go', action: 'click' }), { found: false, reason: 'disabled' })
-    assert.equal(partial.getAttribute('data-dsh-web-run-label-target'), null)
     const enabled = make('button', {}, { innerText: 'Go' })
     elements.push(enabled)
-    assert.equal(extractControlsInPage({ label: 'Go', action: 'click' }).found, true)
-    assert.equal(enabled.getAttribute('data-dsh-web-run-label-target'), '1')
+    assert.equal(extractControlsInPage({ label: 'Go', action: 'click' }), enabled)
     assert.equal(extractControlsInPage({ label: 'Missing', action: 'click' }).found, false)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
@@ -582,10 +591,7 @@ test('extractControlsInPage matches aria-labelledby accessible names', () => {
   }
   const labelSpan = { innerText: 'Email address', textContent: 'Email address' }
   const document = {
-    querySelectorAll(selector) {
-      if (selector === '[data-dsh-web-run-label-target]') return attrs.has('data-dsh-web-run-label-target') ? [input] : []
-      return [input]
-    },
+    querySelectorAll() { return [input] },
     getElementById(id) { return id === 'lbl-1' ? labelSpan : null },
   }
   const window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
@@ -594,9 +600,7 @@ test('extractControlsInPage matches aria-labelledby accessible names', () => {
   globalThis.document = document
   globalThis.window = window
   try {
-    const result = extractControlsInPage({ label: 'Email address', action: 'type' })
-    assert.equal(result.found, true)
-    assert.equal(input.getAttribute('data-dsh-web-run-label-target'), '1')
+    assert.equal(extractControlsInPage({ label: 'Email address', action: 'type' }), input)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
@@ -618,10 +622,8 @@ test('extractControlsInPage fails fast for labels whose associated control is di
   try {
     const byFor = extractControlsInPage({ label: 'Disabled input', action: 'click' })
     assert.deepEqual(byFor, { found: false, reason: 'disabled' })
-    assert.equal(document.querySelector('label').getAttribute('data-dsh-web-run-label-target'), null)
     const wrapped = extractControlsInPage({ label: 'Wrapped control', action: 'click' })
     assert.deepEqual(wrapped, { found: false, reason: 'disabled' })
-    assert.equal(document.getElementById('wrapped-label').getAttribute('data-dsh-web-run-label-target'), null)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
@@ -649,7 +651,7 @@ test('extractControlsInPage never copies a password input value into its label',
     baseURI: 'https://fixture.invalid/',
     title: 'Login',
     querySelectorAll(selector) {
-      return selector === '[data-dsh-web-run-ref]' || selector === '[data-dsh-web-run-label-target]' ? [] : [input]
+      return selector === '[data-dsh-web-run-ref]' ? [] : [input]
     },
   }
   const window = { getComputedStyle: () => ({ display: 'inline', visibility: 'visible', opacity: '1' }) }
@@ -697,7 +699,7 @@ test('extractControlsInPage prefers associated labels and does not use a text in
     baseURI: 'https://fixture.invalid/',
     title: 'Form',
     querySelectorAll(selector) {
-      if (selector === '[data-dsh-web-run-ref]' || selector === '[data-dsh-web-run-label-target]') return []
+      if (selector === '[data-dsh-web-run-ref]') return []
       return [labeled, unlabeled]
     },
   }
@@ -791,22 +793,36 @@ test('a clipped checkbox uses its visible label for click and its own keyboard t
   const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
   const inspect = runInContext(`(${extractControlsInPage})`, realm)
   for (const [action, expected] of [['click', 'LABEL'], ['press', 'INPUT']]) {
-    assert.ok(inspect({ label: 'Accept', action }).found)
-    assert.equal(document.querySelector('[data-dsh-web-run-label-target]').tagName, expected)
+    assert.equal(inspect({ label: 'Accept', action }).tagName, expected)
   }
 })
 
 test('label resolution does not replace an inert exact target or match a wrapped option', () => {
   const document = domino.createDocument('<button>Save as</button><div inert><button>Save</button></div>'
-    + '<label>Theme<select><option>Ocean</option></select></label>')
+    + '<label id="theme">Theme<select aria-labelledby="theme"><option>Ocean</option></select></label>')
   const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
   const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  assert.equal(inspect({ maxControls: 10, offset: 0 }).controls.at(-1).label, 'Theme')
+  assert.equal(inspect({ label: 'Ocean', action: 'select' }).reason, 'not-found')
   for (const action of ['click', 'press']) {
     assert.equal(inspect({ label: 'Save', action }).reason, 'disabled')
     assert.equal(inspect({ label: 'Ocean', action }).reason, 'not-found')
-    assert.equal(document.querySelector('[data-dsh-web-run-label-target]'), null)
   }
-  assert.equal(inspect({ label: 'Theme', action: 'click' }).found, true)
+  assert.equal(inspect({ label: 'Theme', action: 'click' }), document.querySelector('select'))
+})
+
+test('image names participate in exact matching without exposing hidden alternatives', () => {
+  const document = domino.createDocument('<button>Save as copy</button>'
+    + '<button id="save" disabled><span><img alt="Save"></span><img aria-hidden="true" alt="Draft"></button>'
+    + '<a href="/edit"><img alt="Edit"> profile<span style="display:none"><img alt="Hidden"></span></a>')
+  const realm = createContext({ document, URL, window: { getComputedStyle: element => element.style } })
+  const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  const snapshot = inspect({ maxControls: 10, offset: 0 })
+  assert.deepEqual(Array.from(snapshot.controls, c => c.label), ['Save as copy', 'Save', 'Edit profile'])
+  assert.equal(inspect({ label: 'Save', action: 'click' }).reason, 'disabled')
+  document.getElementById('save').disabled = false
+  assert.equal(inspect({ label: 'Save', action: 'click' }).id, 'save')
+  assert.equal(inspect({ label: 'Edit profile', action: 'press' }), document.querySelector('a'))
 })
 
 test('snapshotControls pages by visible position and preserves off-window refs without trusting clones', async () => {
@@ -909,6 +925,6 @@ test('ARIA menu/switch roles and contenteditable are addressable controls', asyn
   }
   assert.ok(!labels.includes('Close dialog'))
   const inspect = runInContext(`(${extractControlsInPage})`, realm)
-  assert.equal(inspect({ label: 'Save', action: 'click' }).found, true)
-  assert.equal(inspect({ label: 'Note', action: 'type' }).found, true)
+  assert.equal(inspect({ label: 'Save', action: 'click' }), document.querySelector('[role=menuitem]'))
+  assert.equal(inspect({ label: 'Note', action: 'type' }), document.querySelector('[contenteditable]'))
 })

@@ -1,14 +1,14 @@
 # Requirements and configuration
 
-This page lists requirements, settings-page behavior and the complete config field table for the `web-run` profile row; the settings page writes a validated candidate through `configEditor` and restarts the plugin.
+Open **Plugins → Web run** to configure the browser backend and limits. DSH's
+`configEditor` saves to the profile patch, or to the shared home patch if it
+overrides the `web-run` configuration. A home edit affects every profile using
+that override. The current row is complete: a save changes only the edited
+fields, preserves untouched raw `!!js` expressions and does not restore omitted
+fields from lower layers. After the plugin restarts, the form shows the running
+configuration, including changes from other pages, and clears prior test results.
 
-Open **Plugins → Web run** to configure the browser backend and limits. The
-page reads the running row config and saves a validated candidate through the
-profile's configEditor; the plugin restarts after a save. Only fields changed
-by the saving page are merged into the current row, the response carries the
-resulting effective config including concurrent changes from other pages, and
-untouched fields keep their stored raw `!!js` expressions. The basic form shows
-browser source (`auto`, `local`, or `endpoint`), the **Use isolated
+The basic form shows browser source (`auto`, `local`, or `endpoint`), the **Use isolated
 anonymous context** toggle, the matching local executable path plus profile
 directory (when not isolated) or connection protocol/endpoint fields, and the
 HTTP(S) proxy. Source and target fields share one draft, so switching between
@@ -21,9 +21,11 @@ visible local/endpoint row has a **Test browser** button that connects/launches
 the configured browser and renders a trivial probe document. When the test must
 create a context it uses an isolated probe context (and a temporary profile for
 local ordinary launches) so it does not contend with a running instance for
-`userDataDir`; on an endpoint that already exposes a default context it just
-opens and closes a probe page there without modifying that context. All limits
-and advanced fields are folded under **Advanced options**.
+`userDataDir`. In ordinary mode an existing endpoint context is checked for
+incompatible overrides (`userAgent` and `ignoreHttpsErrors`) before a probe
+page is opened there. The test does not exercise a site's proxy route. Plugin
+unload cancels pending browser tests. All limits and advanced fields are folded
+under **Advanced options**.
 
 ## Requirements
 
@@ -45,7 +47,7 @@ default.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `browserSource` | `auto` | `auto` uses `browserEndpoint`, then `$DSH_BROWSER_ENDPOINT`, then local launch when neither is set. `local` ignores endpoints; `endpoint` requires one. |
+| `browserSource` | `auto` | `auto` uses `browserEndpoint`, then `$DSH_BROWSER_ENDPOINT`, then local launch when neither is set. `local` ignores endpoints. Setting `endpoint` or editing its endpoint requires a valid configured URL or environment fallback; unrelated saves do not require a browser. |
 | `autoTarget` | `endpoint` | Legacy compatibility only: `auto` with `autoTarget: local` is shown as `local`. Selecting `auto` again restores endpoint discovery. |
 | `isolated` | `false` | Open a fresh isolated anonymous context per live document instead of the default ordinary page. See [architecture.md](../architecture.md#how-a-fetch-is-served). |
 | `browserEndpoint` | `""` | Existing browser endpoint: a CDP URL (`http://host:port`, `ws://host/devtools/browser/…`) or a Playwright browser-server URL (`ws://host:port/…`). Empty uses `$DSH_BROWSER_ENDPOINT` when source resolves to endpoint, otherwise launches locally. Stored even when source is `local` so switching back reuses it. |

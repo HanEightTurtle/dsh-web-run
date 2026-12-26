@@ -43,6 +43,8 @@ Document current behavior at the [owning level](README.md). Update affected test
 | Trigger | Change to the main flow | Rejoin and verify |
 | --- | --- | --- |
 | Interaction is intended | Open directly in `browser` mode instead of doing an HTTP probe | At step 3 use the live controls, act once, check the delta and refresh only if needed; test ref identity and target resolution |
+| A page changes between lookup and dispatch | Keep the original element and select by label and value rather than position | At step 3 verify reordered options still work and detached targets fail; refresh stale refs instead of replaying the action |
+| Calls overlap on a document | Queue reads and close behind earlier work before acquiring browser capacity | At step 3 read the published snapshot or stop if closed; test cancellation on either side of slot handoff |
 | A control has keyboard access but no pointer target | Preserve its ref, show a `press` hint and refuse `click` if still blocked | At step 3 choose the intended action explicitly; verify that a rejected click dispatches neither a click nor a key |
 | Challenge, likely shell or recoverable transport failure | Try a live page in step 2; don't reject usable text or controls just because the text didn't change | Return to step 3 on success; test static short pages, slow rendering, unresolved loading screens and challenges separately |
 | Markup interrupts a phrase | Only after a literal miss, look for the same wording across inline formatting | At step 3 use the original positions; verify code, links and pagination separately |
@@ -68,7 +70,8 @@ For an unknown scenario, keep reproducible evidence rather than a permanent rule
 | Return an outline or more results | Tokens and potentially another call | Yes: defer until requested; include the next position and live targets when useful |
 | Launch Chromium and wait for rendering | Startup, page resources and latency | Yes for static reads; no for explicit interaction |
 | Distinguish keyboard and pointer access | Local style and geometry checks in existing page calls, no extra output for ordinary controls | Show the exception with the ref; recheck before dispatch because the page can change |
-| Validate a new destination or a mutation target | Request or driver checks | No: a wrong request or click cannot be undone by checking later |
+| Validate a new destination or a mutation target | Request checks or one retained element handle per targeted action | No: a wrong request or click cannot be undone by checking later |
+| Reserve the document before browser work | A local queue; only overlapping calls on that document wait for it | No: a stale read or early close is already visible by the time the action starts |
 
 Measure task completion, calls, request count and estimated call/result tokens against the same `web_fetch` content. Report schema cost separately. Full reads can cost more than one direct fetch. See [benchmark and tests](code/implementation.md#tests).
 

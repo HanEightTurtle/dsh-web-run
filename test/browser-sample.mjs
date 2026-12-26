@@ -29,11 +29,15 @@ export const offlineBrowser = {
     const evaluate = (fn, ...args) => runInContext(`(${fn})`, realm)(...args)
     const page = {
       url: () => url, content: () => document.documentElement.outerHTML, evaluate,
+      evaluateHandle(fn, arg) {
+        const result = evaluate(fn, arg)
+        return { asElement: () => result?.nodeType === 1 ? page.locator(result) : null, jsonValue: () => result, async dispose() {} }
+      },
       locator(selector) {
-        const element = document.querySelector(selector)
+        const element = typeof selector === 'string' ? document.querySelector(selector) : selector
         return {
-          evaluateAll: (fn, arg) => evaluate(fn, Array.from(document.querySelectorAll(selector)), arg),
           evaluate: (fn, arg) => evaluate(fn, element, arg),
+          async dispose() {},
           click() { document.activeElement = element; choose(element) },
         }
       },

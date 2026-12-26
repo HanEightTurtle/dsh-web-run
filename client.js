@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
         field_connectMode: 'Connection protocol',
         hint_connectMode: 'CDP uses connectOverCDP. Playwright uses chromium.connect for a Playwright browser server such as ws://127.0.0.1:3000/chromium/playwright. Auto infers Playwright for WebSocket URLs without /devtools/.',
         field_browserEndpoint: 'Browser endpoint',
-        hint_browserEndpoint: 'CDP URL (http://127.0.0.1:9222 or ws://host/devtools/browser/...) or Playwright browser-server URL (ws://127.0.0.1:3000/chromium/playwright).',
+        hint_browserEndpoint: 'CDP URL (http://127.0.0.1:9222 or ws://host/devtools/browser/...) or Playwright browser-server URL (ws://127.0.0.1:3000/chromium/playwright). Endpoint mode requires this URL or DSH_BROWSER_ENDPOINT.',
         field_proxy: 'Proxy',
         hint_proxy: 'HTTP(S) proxy for HTTP fetches and isolated browser pages. Ordinary browser pages ignore this override. Leave empty to follow DSH proxy settings. Test checks reachability from the DSH Host, not the browser.',
         testProxy: 'Test',
@@ -102,8 +102,7 @@ window.__ModuleLoader__.load({
         reload: 'Reload',
         reloadHint: 'Discard unsaved edits and read the settings again from the Host.',
         unsaved: 'Unsaved changes',
-        saved: 'Saved. The plugin restarted with the new configuration.',
-        documentPath: 'Profile patch: {path}',
+        saved: 'Settings saved.',
         envEndpoint: 'Environment endpoint: {endpoint}',
         entryMissing: 'The profile entry “web-run” is unavailable.',
         invalidNumber: '“{field}” must be an integer.',
@@ -127,7 +126,7 @@ window.__ModuleLoader__.load({
         field_connectMode: '连接协议',
         hint_connectMode: 'CDP 使用 connectOverCDP；Playwright 使用 chromium.connect 连接浏览器服务（例如 ws://127.0.0.1:3000/chromium/playwright）；auto 对不含 /devtools/ 的 WebSocket 地址自动使用 Playwright。',
         field_browserEndpoint: '浏览器端点',
-        hint_browserEndpoint: 'CDP 地址（http://127.0.0.1:9222 或 ws://host/devtools/browser/...）或 Playwright 浏览器服务地址（ws://127.0.0.1:3000/chromium/playwright）。',
+        hint_browserEndpoint: 'CDP 地址（http://127.0.0.1:9222 或 ws://host/devtools/browser/...）或 Playwright 浏览器服务地址（ws://127.0.0.1:3000/chromium/playwright）。端点模式下必须填写此地址或设置 DSH_BROWSER_ENDPOINT。',
         field_proxy: '代理',
         hint_proxy: 'HTTP 抓取和隔离浏览器页面使用的 HTTP(S) 代理。普通浏览器页面忽略此项。留空则遵循 DSH 代理设置。测试从 DSH Host 而非浏览器检查连通性。',
         testProxy: '测试',
@@ -202,8 +201,7 @@ window.__ModuleLoader__.load({
         reload: '重新读取',
         reloadHint: '丢弃未保存的修改，重新从 Host 读取配置。',
         unsaved: '有未保存的修改',
-        saved: '已保存，插件已按新配置重启。',
-        documentPath: 'Profile 补丁：{path}',
+        saved: '设置已保存。',
         envEndpoint: '环境变量端点：{endpoint}',
         entryMissing: 'Profile 条目“web-run”不可用。',
         invalidNumber: '“{field}”必须是整数。',
@@ -363,22 +361,16 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function clone(value) {
-      return JSON.parse(JSON.stringify(value))
-    }
-
     function draftFromConfig(config, defaults) {
       const draft = {}
       for (const field of ALL_FIELDS) {
-        if (field.pseudo === true) continue
         const value = config?.[field.key]
         const fallback = defaults?.[field.key]
         if (field.type === 'boolean') draft[field.key] = value === true
         else if (field.type === 'json') {
           const chosen = value === undefined ? fallback : value
           draft[field.key] = JSON.stringify(chosen ?? (field.jsonType === 'array' ? [] : {}), null, 2)
-        } else if (field.type === 'number') draft[field.key] = value === undefined ? '' : String(value)
-        else draft[field.key] = value === undefined ? '' : String(value)
+        } else draft[field.key] = value === undefined ? '' : String(value)
       }
       if (draft.browserSource === 'auto' && config?.autoTarget === 'local') draft.browserSource = 'local'
       return draft
@@ -387,7 +379,6 @@ window.__ModuleLoader__.load({
     function buildConfig(draft, tr) {
       const config = {}
       for (const field of ALL_FIELDS) {
-        if (field.pseudo === true) continue
         const raw = draft[field.key]
         const label = tr('field_' + field.key)
         if (field.type === 'boolean') {
@@ -440,7 +431,7 @@ window.__ModuleLoader__.load({
         )
       }
       if (field.type === 'select') {
-        const optionKey = 'opt_' + (field.pseudo === true ? field.key : field.key)
+        const optionKey = 'opt_' + field.key
         const selectStyle = action === undefined ? styles.input : styles.inlineInput
         const selectNode = h('select', {
           id: inputId,
@@ -513,7 +504,10 @@ window.__ModuleLoader__.load({
       }
       const activeTest = isProxy ? proxyTest : (browserTestField ? browserTest : {})
       const feedback = (isProxy || browserTestField) && activeTest.result
-        ? h('p', { style: activeTest.result.ok ? styles.notice : styles.error }, activeTest.result.message)
+        ? h('p', {
+          role: activeTest.result.ok ? 'status' : 'alert',
+          style: activeTest.result.ok ? styles.notice : styles.error,
+        }, activeTest.result.message)
         : undefined
       return h(FieldControl, {
         key: field.key,
@@ -531,7 +525,8 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null)
       const [draft, setDraft] = useState(null)
       const [baseline, setBaseline] = useState(null)
-      const [busy, setBusy] = useState(false)
+      const [pending, setPending] = useState(null)
+      const disabled = pending !== null
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [proxyTesting, setProxyTesting] = useState(false)
@@ -540,33 +535,32 @@ window.__ModuleLoader__.load({
       const [browserResult, setBrowserResult] = useState(null)
       const proxySeq = useRef(0)
       const browserSeq = useRef(0)
-      const draftRef = useRef(null)
-
-      useEffect(() => {
-        draftRef.current = draft
-      }, [draft])
+      const resetTests = (includeProxy = true) => {
+        if (includeProxy) {
+          proxySeq.current += 1
+          setProxyTesting(false)
+          setProxyResult(null)
+        }
+        browserSeq.current += 1
+        setBrowserTesting(false)
+        setBrowserResult(null)
+      }
 
       const load = async () => {
-        proxySeq.current += 1
-        browserSeq.current += 1
-        setProxyTesting(false)
-        setBrowserTesting(false)
-        setBusy(true)
+        resetTests()
+        setPending('load')
         setError('')
         setNotice('')
-        setProxyResult(null)
-        setBrowserResult(null)
         try {
-          const value = await api('load')
-          setData(value)
-          const next = draftFromConfig(value.config, value.defaults)
-          draftRef.current = next
+          const { config, ...data } = await api('load')
+          setData(data)
+          const next = draftFromConfig(config, data.defaults)
           setDraft(next)
-          setBaseline(clone(next))
+          setBaseline(next)
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
-          setBusy(false)
+          setPending(null)
         }
       }
 
@@ -575,12 +569,10 @@ window.__ModuleLoader__.load({
       }, [])
 
       const update = (key, value) => {
-        const next = draft === null ? null : { ...draft, [key]: value }
-        draftRef.current = next
-        setDraft(next)
+        setDraft({ ...draft, [key]: value })
+        setError('')
         setNotice('')
-        setBrowserResult(null)
-        if (key === 'proxy') setProxyResult(null)
+        resetTests(key === 'proxy')
       }
 
       const testProxy = async () => {
@@ -591,13 +583,11 @@ window.__ModuleLoader__.load({
           return
         }
         const seq = ++proxySeq.current
-        const startedProxy = String(draftRef.current?.proxy ?? '').trim()
         setProxyTesting(true)
         setProxyResult(null)
         try {
           const value = await api('testProxy', { proxy })
           if (seq !== proxySeq.current) return
-          if (String(draftRef.current?.proxy ?? '').trim() !== startedProxy) return
           if (value?.reachable === true) {
             setProxyResult({
               ok: true,
@@ -615,7 +605,6 @@ window.__ModuleLoader__.load({
           }
         } catch (cause) {
           if (seq !== proxySeq.current) return
-          if (String(draftRef.current?.proxy ?? '').trim() !== startedProxy) return
           setProxyResult({
             ok: false,
             message: t('proxyUnreachable', { reason: cause instanceof Error ? cause.message : String(cause) }),
@@ -628,14 +617,12 @@ window.__ModuleLoader__.load({
       const testBrowser = async () => {
         if (draft === null) return
         const seq = ++browserSeq.current
-        const startedDraft = JSON.stringify(draftRef.current ?? draft)
         setBrowserTesting(true)
         setBrowserResult(null)
         try {
           const config = buildConfig(draft, t)
           const value = await api('testBrowser', { config })
           if (seq !== browserSeq.current) return
-          if (JSON.stringify(draftRef.current ?? {}) !== startedDraft) return
           if (value?.ok === true) {
             setBrowserResult({ ok: true, message: t('browserTestOk', { mode: String(value.mode ?? '') }) })
           } else {
@@ -643,7 +630,6 @@ window.__ModuleLoader__.load({
           }
         } catch (cause) {
           if (seq !== browserSeq.current) return
-          if (JSON.stringify(draftRef.current ?? {}) !== startedDraft) return
           setBrowserResult({ ok: false, message: t('browserTestFail', { reason: cause instanceof Error ? cause.message : String(cause) }) })
         } finally {
           if (seq === browserSeq.current) setBrowserTesting(false)
@@ -652,38 +638,36 @@ window.__ModuleLoader__.load({
 
       const save = async () => {
         if (draft === null) return
-        setBusy(true)
+        setPending('save')
         setError('')
         setNotice('')
         try {
           const config = buildConfig(draft, t)
           const baselineConfig = buildConfig(baseline ?? draft, t)
           const changes = ALL_FIELDS
-            .filter(field => field.pseudo !== true && JSON.stringify(config[field.key]) !== JSON.stringify(baselineConfig[field.key]))
+            .filter(field => JSON.stringify(config[field.key]) !== JSON.stringify(baselineConfig[field.key]))
             .map(field => field.key)
           const value = await api('save', { config, changes })
-          const next = draftFromConfig(value.config ?? config, data?.defaults)
-          setData(current => current === null ? current : { ...current, config: value.config ?? config, documentPath: value.documentPath ?? current.documentPath })
-          draftRef.current = next
+          const next = draftFromConfig(value.config, data.defaults)
+          resetTests()
           setDraft(next)
-          setBaseline(clone(next))
+          setBaseline(next)
           setNotice(t('saved'))
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
-          setBusy(false)
+          setPending(null)
         }
       }
 
       if (data === null || draft === null) {
         return h('div', { style: styles.page },
           h('p', { style: error === '' ? styles.hint : styles.error }, error === '' ? t('loading') : error),
-          h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => void load() }, t('retry')),
+          h('button', { type: 'button', style: styles.button, disabled, onClick: () => void load() }, t('retry')),
         )
       }
 
       const dirty = JSON.stringify(draft) !== JSON.stringify(baseline)
-      const disabled = busy
 
       return h('div', { style: styles.page },
         h('p', { style: styles.hint }, t('intro')),
@@ -714,20 +698,19 @@ window.__ModuleLoader__.load({
             style: primaryStyle(disabled || !dirty),
             disabled: disabled || !dirty,
             onClick: () => void save(),
-          }, busy ? t('saving') : t('save')),
+          }, pending === 'save' ? t('saving') : t('save')),
           h('button', {
             type: 'button',
             style: buttonStyle(disabled),
             disabled,
             title: t('reloadHint'),
             onClick: () => void load(),
-          }, t('reload')),
+          }, pending === 'load' ? t('loading') : t('reload')),
           dirty ? h('span', { style: styles.dirty }, t('unsaved')) : null,
-          notice ? h('span', { style: styles.notice }, notice) : null,
-          error ? h('span', { style: styles.error }, error) : null,
+          notice ? h('span', { role: 'status', style: styles.notice }, notice) : null,
+          error ? h('span', { role: 'alert', style: styles.error }, error) : null,
         ),
         data.envEndpoint ? h('p', { style: styles.badge }, t('envEndpoint', { endpoint: data.envEndpoint })) : null,
-        data.documentPath ? h('p', { style: styles.badge }, t('documentPath', { path: data.documentPath })) : null,
       )
     }
 

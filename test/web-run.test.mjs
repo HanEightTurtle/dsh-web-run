@@ -5,12 +5,21 @@ import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import domino from '@mixmark-io/domino'
 import { Config, apply, WebRunRuntime } from '../index.js'
+import { BrowserTier } from '../lib/browser.js'
 import { offlineBrowser } from './browser-sample.mjs'
 import { validateFetchDestination } from '../lib/policy.js'
 import { formatScrollPosition, readScrollPositionInPage, scrollPageInPage, selectOptionInPage } from '../lib/web-run.js'
 
 const ctx = { logger: { debug() {}, warn() {}, info() {} } }
 const localConfig = (overrides = {}) => Config({ allowPrivateAddresses: true, actionSettleMs: 0, ...overrides })
+
+/** Driver doubles without a DOM use their existing control implementation as a handle. */
+async function refHandle(fn, arg) {
+  const result = arg.label ? await this.evaluate(fn, arg) : undefined
+  const target = this.locator(arg.label || `[data-dsh-web-run-ref="${arg}"]`)
+  const missing = result?.found === false || await target.count?.() === 0
+  return { asElement: () => missing ? null : target, jsonValue: () => result, async dispose() {} }
+}
 
 /** Local HTML server for the HTTP document model tests. */
 async function htmlFixture(t) {
@@ -1162,7 +1171,7 @@ test('browser action deltas detect reordered identical controls and duplicate he
   let state = '<html><head><title>Dup</title></head><body><h2>Dup</h2><p>x</p><h2>Dup</h2><button>Choose</button><button>Choose</button></body></html>'
   let reordered = false
   const controls = () => reordered
-    ? [{ ref: 1, uid: 'c2', tag: 'button', label: 'Choose' }, { ref: 2, uid: 'c1', tag: 'button', label: 'Choose' }]
+    ? [{ ref: 2, uid: 'c2', tag: 'button', label: 'Choose' }, { ref: 1, uid: 'c1', tag: 'button', label: 'Choose' }]
     : [{ ref: 1, uid: 'c1', tag: 'button', label: 'Choose' }, { ref: 2, uid: 'c2', tag: 'button', label: 'Choose' }]
   const session = {
     page: {
@@ -1172,6 +1181,7 @@ test('browser action deltas detect reordered identical controls and duplicate he
         if (fn?.name === 'extractControlsInPage') return { title: 'Dup', controls: controls(), readyState: 'complete' }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
@@ -1200,8 +1210,8 @@ test('browser action deltas detect reordered identical controls and duplicate he
   assert.match(clicked, /Heading changes:/)
   assert.match(clicked, /- ## Dup/)
   assert.doesNotMatch(clicked, /Controls: unchanged/)
-  assert.match(clicked, /~ \[2->1\] button "Choose"/)
-  assert.match(clicked, /~ \[1->2\] button "Choose"/)
+  assert.match(clicked, /Controls reordered; see outline/)
+  assert.doesNotMatch(clicked, /->|^[+-] \[/m)
   assert.doesNotMatch(clicked, /call outline/)
 })
 
@@ -1223,6 +1233,7 @@ test('browser action deltas pair rebuilt controls and report same-size body chan
         if (fn?.name === 'extractControlsInPage') return { title: 'Dup', controls: controls(), readyState: 'complete' }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
@@ -1274,6 +1285,7 @@ test('browser action deltas bound large change lists and point to outline', asyn
         if (fn?.name === 'extractControlsInPage') return { title: 'Many', controls: changed ? makeControls('New') : makeControls('Old'), readyState: 'complete' }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
@@ -1408,6 +1420,7 @@ test('same-URL document replacement during snapshot extraction is retried or rej
         }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
@@ -1539,11 +1552,11 @@ test('keyboard-only controls have distinct refs and live preflight never substit
     return {
       ...locator,
       first() { return this },
-      count: () => 1,
+      elementHandle() { return this },
       click() { record('click') },
       press(key) { record('press', key) },
       fill(text) { record('fill', text) },
-      selectOption(value) { record('select', value.index) },
+      selectOption(option) { record('select', option.label); return [option.value] },
     }
   }
   const runtime = new WebRunRuntime(ctx, localConfig(), { browser: { openLive: () => opened } })
@@ -1570,7 +1583,7 @@ test('keyboard-only controls have distinct refs and live preflight never substit
   assert.match(clicked, /~ \[2\] button "Save"(?:\n|$)/)
   await run('type', { label: 'Search', text: 'alpha' })
   await run('select', { label: 'Color', text: 'Blue' })
-  assert.deepEqual(actions, [['press', 'save', 'Enter'], ['click', 'save', undefined], ['fill', 'INPUT', 'alpha'], ['select', 'SELECT', 0]])
+  assert.deepEqual(actions, [['press', 'save', 'Enter'], ['click', 'save', undefined], ['fill', 'INPUT', 'alpha'], ['select', 'SELECT', 'Blue']])
 })
 
 test('inline row refs defer to outline when a control needs keyboard interaction', async t => {
@@ -1613,6 +1626,7 @@ test('control groups preserve state, raw destinations and row identity across re
   const page = {
     url: () => url, content: async () => html,
     evaluate: async fn => fn.name === 'extractControlsInPage' ? { controls } : undefined,
+    evaluateHandle: refHandle,
     locator: () => ({ first() { return this }, async click() {} }),
   }
   const browser = { async openLive() { return { ok: true, status: 200, html, url, session: { page, blocked: {}, async close() {} } } } }
@@ -1827,15 +1841,16 @@ test('select action chooses an option and reports selected text and focus change
         }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: (selector) => {
         const locator = {
           first() { return locator },
           async count() { return 1 },
           async evaluate(fn, arg) {
             if (fn?.name !== 'selectOptionInPage') return undefined
-            assert.match(selector, /data-dsh-web-run-ref="1"|data-dsh-web-run-label-target="1"/)
-            if (arg === 'Blue' || arg === 'blue') return { ok: true, index: 1, value: 'blue', label: 'Blue' }
-            if (arg === 'Red' || arg === 'red') return { ok: true, index: 0, value: 'red', label: 'Red' }
+            assert.match(selector, /data-dsh-web-run-ref="1"|^Color$/)
+            if (arg === 'Blue' || arg === 'blue') return { ok: true, value: 'blue', label: 'Blue' }
+            if (arg === 'Red' || arg === 'red') return { ok: true, value: 'red', label: 'Red' }
             if (arg === 'Disabled') return { ok: false, reason: 'option-disabled', value: 'disabled', label: 'Disabled' }
             return {
               ok: false,
@@ -1845,8 +1860,8 @@ test('select action chooses an option and reports selected text and focus change
           },
           async selectOption(option, options) {
             selectedCalls.push({ option, timeout: options?.timeout })
-            if (option.index === 1) state = { value: 'blue', selected: 'Blue', focused: true }
-            if (option.index === 0) state = { value: 'red', selected: 'Red', focused: true }
+            state = { value: option.value, selected: option.label, focused: true }
+            return [option.value]
           },
           async click() {},
           async fill() {},
@@ -1876,12 +1891,12 @@ test('select action chooses an option and reports selected text and focus change
   assert.match(selected, /Action select completed/)
   assert.match(selected, /Focus: \[1\] select "Color"/)
   assert.match(selected, /~ \[1\] select "Color" value="blue" selected="Blue"/)
-  assert.deepEqual(selectedCalls.at(-1).option, { index: 1 })
+  assert.deepEqual(selectedCalls.at(-1).option, { value: 'blue', label: 'Blue' })
 
   const selectedByLabel = await runtime.execute(undefined, { action: 'select', doc_id: id, label: 'Color', text: 'red' })
   assert.match(selectedByLabel, /selected="Red"/)
   assert.doesNotMatch(selectedByLabel, /Focus:/)
-  assert.deepEqual(selectedCalls.at(-1).option, { index: 0 })
+  assert.deepEqual(selectedCalls.at(-1).option, { value: 'red', label: 'Red' })
 
   await assert.rejects(
     runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Missing' }),
@@ -1891,7 +1906,7 @@ test('select action chooses an option and reports selected text and focus change
     runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Disabled' }),
     /option "Disabled" \(value "disabled"\) is disabled; choose an enabled option/,
   )
-  assert.equal(selectedCalls.at(-1).option.index, 0)
+  assert.equal(selectedCalls.length, 2)
   await assert.rejects(
     runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: '' }),
     /select requires a non-empty option label or value in text/,
@@ -1904,11 +1919,10 @@ test('selectOptionInPage reports disabled options and disabled optgroups as opti
     + '<optgroup label="Group" disabled><option value="c">Gamma</option></optgroup></select>',
   )
   const select = document.querySelector('select')
-  assert.deepEqual(selectOptionInPage(select, 'Alpha'), { ok: true, index: 0, value: 'a', label: 'Alpha' })
+  assert.deepEqual(selectOptionInPage(select, 'Alpha'), { ok: true, value: 'a', label: 'Alpha' })
   assert.deepEqual(selectOptionInPage(select, 'b'), {
     ok: false,
     reason: 'option-disabled',
-    index: 1,
     value: 'b',
     label: 'Beta',
   })
@@ -1944,9 +1958,11 @@ test('type fails fast when its target or focused element is not editable', async
         }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: selector => {
         const locator = {
           first() { return locator },
+          elementHandle() { return locator },
           async count() { return 1 },
           async evaluate(fn) {
             if (selector === '#missing') throw new Error('Timeout 15000ms exceeded during inspection')
@@ -2002,21 +2018,17 @@ test('ref actions reject a clone made after the last outline instead of redirect
   const document = domino.createDocument('<button data-dsh-web-run-ref="1">Save</button>')
   const original = document.querySelector('button')
   const refs = new WeakMap([[original, 1]])
-  const page = { locator(selector) {
-    return {
-      async evaluateAll(fn, ref) {
-        const nodes = Array.from(document.querySelectorAll(selector))
-        return runInNewContext(`(${fn})(nodes, ref)`, { nodes, ref, __dshWebRunControlRefs: { refs } })
-      },
-      match() { return document.querySelector(selector) },
-    }
+  const page = { evaluateHandle(fn, ref) {
+    const node = runInNewContext(`(${fn})(ref)`, { document, ref, __dshWebRunControlRefs: { refs } })
+    return { asElement: () => node, async dispose() {} }
   } }
   const clone = original.cloneNode(true)
   document.body.insertBefore(clone, original)
-  const locator = await runtime.resolveLocator(page, { ref: 1 }, 'click')
-  assert.equal(locator.match(), original)
+  const element = await runtime.resolveTarget(page, { ref: 1 }, 'click')
   document.body.replaceChild(original.cloneNode(true), original)
-  await assert.rejects(runtime.resolveLocator(page, { ref: 1 }, 'click'), /ref 1 is no longer available/)
+  assert.equal(element, original)
+  assert.equal(element.parentNode, null)
+  await assert.rejects(runtime.resolveTarget(page, { ref: 1 }, 'click'), /ref 1 is no longer available/)
 })
 
 test('history actions accept a timeout only after the page navigated', async t => {
@@ -2133,6 +2145,24 @@ test('unknown refs fail clearly and a page snapshot updates after action', async
   await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: id, ref: 99 }), /no longer available/)
   await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: id }), /requires ref, selector, or label/)
   await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: id, ref: 1, label: 'Go' }), /only one of/)
+})
+
+test('HTTP diagnostics keep the raw error only in cause, including on escalation', async t => {
+  const messages = []
+  const error = new Error('unexpected reply for https://192.0.2.1/private?token=QUERY_MARKER\nAuthorization: HEADER_MARKER')
+  const runtime = new WebRunRuntime({ logger: { debug: line => messages.push(line) } }, localConfig(), {
+    http: { async fetch() { throw error } }, browser: liveBrowserFixture().tier,
+  })
+  t.after(() => runtime.dispose())
+  const args = { action: 'open', url: 'https://192.0.2.1/report' }
+  await assert.rejects(runtime.execute(undefined, { ...args, mode: 'http' }), failure => {
+    assert.equal(failure.cause, error)
+    assert.doesNotMatch(failure.message, /MARKER|private/)
+    return true
+  })
+  assert.doesNotMatch(await runtime.execute(undefined, args), /MARKER|private/)
+  assert.match(messages.join(' '), /HTTP tier failed/)
+  assert.doesNotMatch(messages.join(' '), /MARKER|private/)
 })
 
 test('auto mode escalates a transport failure and reports a final DNS failure', async t => {
@@ -2476,11 +2506,9 @@ function liveBrowserFixture() {
         return locator
       }
       const page = {
+        evaluateHandle: refHandle,
         locator(selector) {
           return locatorFor(selector)
-        },
-        getByText() {
-          return locatorFor('label')
         },
         async evaluate(fn, ...args) {
           if (fn?.name === 'extractControlsInPage') {
@@ -2653,6 +2681,15 @@ test('direct HTTP fetch validates each hop once and releases redirects before ch
   ])
 })
 
+test('invalid redirect diagnostics do not echo the Location header', async t => {
+  const runtime = new WebRunRuntime(ctx, localConfig())
+  t.after(() => runtime.dispose())
+  runtime.http.send = async () => new Response(null, { status: 302, headers: { location: 'https://[invalid/?token=MARKER' } })
+  await assert.rejects(runtime.execute(undefined, { action: 'open', url: 'https://192.0.2.1/' }), {
+    code: 'WEB_PROVIDER_ERROR', message: 'invalid redirect Location',
+  })
+})
+
 test('ordinary browser proxy resolution ignores the configured proxy while HTTP keeps it', () => {
   const explicit = 'http://explicit.proxy:8080'
   const ordinary = new WebRunRuntime(ctx, localConfig({ proxy: explicit, isolated: false }), {
@@ -2801,6 +2838,7 @@ test('an aborted live action closes the session and converges the underlying ope
       url: () => currentUrl,
       content: async () => '<html><body><h1>Hi</h1><button>Go</button></body></html>',
       evaluate: async () => ({ title: 'Hi', controls: [{ ref: 1, tag: 'button', label: 'Go' }] }),
+      evaluateHandle: refHandle,
       locator() {
         return {
           first() { return this },
@@ -2834,55 +2872,76 @@ test('an aborted live action closes the session and converges the underlying ope
   await runtime.dispose()
 })
 
-test('cancelling a queued live action or outline does not close the existing browser page', async t => {
+async function queuedPage(t) {
   const fake = liveBrowserFixture()
-  let busy = false
-  const waiters = []
-  fake.tier.acquireRenderSlot = (signal) => new Promise((resolve, reject) => {
-    if (!busy) {
-      busy = true
-      resolve()
-      return
-    }
-    const onAbort = () => {
-      const index = waiters.indexOf(waiter)
-      if (index !== -1) waiters.splice(index, 1)
-      reject(signal?.reason ?? new Error('aborted'))
-    }
-    const waiter = () => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }
-    waiters.push(waiter)
-    signal?.addEventListener('abort', onAbort, { once: true })
-    if (signal?.aborted) onAbort()
-  })
-  fake.tier.releaseRenderSlot = () => {
-    const next = waiters.shift()
-    if (next !== undefined) next()
-    else busy = false
-  }
-  const runtime = new WebRunRuntime(ctx, localConfig({ maxBrowserConcurrency: 1 }), { browser: fake.tier })
+  const config = localConfig({ maxBrowserConcurrency: 1, maxDocuments: 1 })
+  const browser = new BrowserTier(ctx, config)
+  browser.openLive = fake.tier.openLive
+  const runtime = new WebRunRuntime(ctx, config, { browser })
   t.after(() => runtime.dispose())
   const opened = await runtime.execute(undefined, { action: 'open', url: 'http://127.0.0.1/app', mode: 'browser' })
-  const id = docIdFrom(opened)
-  await fake.tier.acquireRenderSlot()
-  try {
+  const doc_id = docIdFrom(opened)
+  const run = (args, signal) => runtime.execute(undefined, { ...args, doc_id }, signal)
+  return { browser, runtime, record: fake.record, run }
+}
+
+test('cancellation before and during slot handoff never leaks capacity or touches the page', async t => {
+  const { browser, record, run } = await queuedPage(t)
+  for (const handoff of [false, true]) {
     for (const args of [{ action: 'outline' }, { action: 'click', ref: 1 }]) {
+      await browser.acquireRenderSlot()
       const controller = new AbortController()
-      const pending = runtime.execute(undefined, { ...args, doc_id: id }, controller.signal)
-      await new Promise(resolve => setTimeout(resolve, 0))
+      const pending = run(args, controller.signal)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(browser.renderWaiters.length, 1)
+      if (handoff) browser.releaseRenderSlot()
       controller.abort()
       await assert.rejects(pending, /aborted/)
-      assert.equal(fake.record.closes, 0, `${args.action} cancellation closed the live page`)
-      assert.equal(fake.record.clicks, 0, `${args.action} cancellation touched the page`)
+      if (!handoff) browser.releaseRenderSlot()
+      assert.equal(browser.activeRenders, 0)
+      assert.equal(browser.renderWaiters.length, 0)
+      assert.equal(record.closes, 0)
+      assert.equal(record.clicks, 0)
     }
-  } finally {
-    fake.tier.releaseRenderSlot()
   }
-  const outline = await runtime.execute(undefined, { action: 'outline', doc_id: id })
-  assert.match(outline, /Controls:/)
-  assert.equal(fake.record.closes, 0)
+  assert.match(await run({ action: 'outline' }), /Controls:/)
+})
+
+test('a queued click reserves the document before reads, eviction and close', async t => {
+  const { browser, runtime, record, run } = await queuedPage(t)
+  await browser.acquireRenderSlot()
+  const click = run({ action: 'click', ref: 1 })
+  const find = run({ action: 'find', pattern: 'Clicked title' })
+  const read = run({ action: 'read_range' })
+  const close = run({ action: 'close' })
+  const late = assert.rejects(run({ action: 'read_range' }), /unknown doc_id/)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(record.closes, 0)
+  assert.equal(browser.renderWaiters.length, 1)
+  await assert.rejects(runtime.storeDoc(undefined, {}), /documents are busy/)
+  browser.releaseRenderSlot()
+  assert.match(await click, /Action click completed/)
+  assert.match(await find, /Found 1 match/)
+  assert.match(await read, /Clicked title/)
+  assert.match(await close, /Closed doc_id/)
+  await late
+  assert.equal(record.closes, 1)
+  assert.equal(browser.activeRenders, 0)
+})
+
+test('a browser open stops waiting for another agent’s expired page at its deadline', async t => {
+  const { tier, record } = liveBrowserFixture()
+  const runtime = new WebRunRuntime(ctx, localConfig({ requestTimeoutMs: 30 }), { browser: tier })
+  t.after(() => runtime.dispose())
+  const gate = Promise.withResolvers()
+  const expired = await runtime.storeDoc({}, { live: { close: () => gate.promise } })
+  expired.lastAccess = 0
+  const timer = setTimeout(gate.resolve, 1000)
+  t.after(() => { clearTimeout(timer); gate.resolve() })
+  const start = Date.now()
+  await assert.rejects(runtime.execute({}, { action: 'open', mode: 'browser', url: 'https://192.0.2.1/' }), { code: 'WEB_FETCH_TIMEOUT' })
+  assert.ok(Date.now() - start < 500)
+  assert.equal(record.opens, 0)
 })
 
 test('close waits for an active live action instead of racing the page', async t => {
@@ -2911,6 +2970,7 @@ test('close waits for an active live action instead of racing the page', async t
         }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
@@ -3405,6 +3465,7 @@ test('actions wait for request and navigation activity triggered by the action b
         }
         return undefined
       },
+      evaluateHandle: refHandle,
       locator: () => ({
         first() { return this },
         async count() { return 1 },
