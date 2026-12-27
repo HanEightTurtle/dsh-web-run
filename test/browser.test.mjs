@@ -1063,37 +1063,86 @@ test('dispose during a live open closes the page and returns failure', async () 
   assert.equal(fake.record.pagesClosed, 1)
 })
 
-test('cancelling openLive while the browser launches closes the late browser', async () => {
+test('a retry waits for an abandoned launch and its late close, but can itself be cancelled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
+  const closed = Promise.withResolvers()
   const fake = fakeDriver()
   const originalLaunch = fake.module.chromium.launch
   fake.module.chromium.launch = async (settings) => {
-    entered.resolve()
-    await release.promise
-    return await originalLaunch(settings)
+    const browser = await originalLaunch(settings)
+    if (fake.record.launched.length === 1) {
+      entered.resolve()
+      await release.promise
+      const close = browser.close
+      browser.close = async () => { await close(); await closed.promise }
+    }
+    return browser
   }
   const tier = new BrowserTier(ctx, Config({
     chromeExecutablePath: process.execPath,
     isolated: true,
     browserIdleTimeoutMs: 0,
+    maxBrowserConcurrency: 1,
   }), {
     driver: async () => fake.module,
     endpoint: async () => undefined,
   })
+  t.after(() => tier.dispose())
   const controller = new AbortController()
   const opening = tier.openLive('https://example.test/', { signal: controller.signal })
   await entered.promise
   controller.abort()
-  const outcome = await opening
-  assert.equal(outcome.ok, false)
-  release.resolve()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal((await opening).ok, false)
   assert.equal(tier.connection, undefined, 'the cancelled launch must not stay cached')
-  assert.equal(tier.consecutiveOpenFailures, 0)
-  assert.equal(fake.record.closed, 1, 'the late browser must be closed')
   assert.equal(tier.activeRenders, 0)
-  await tier.dispose()
+
+  const impatient = new AbortController()
+  const waiting = openAndClose(tier, 'https://example.test/', impatient.signal)
+  await setImmediate()
+  assert.equal(fake.record.launched.length, 1, 'still launching')
+  impatient.abort()
+  assert.equal((await waiting).ok, false)
+
+  const retry = openAndClose(tier)
+  release.resolve()
+  await setImmediate()
+  assert.equal(fake.record.closed, 1, 'the late browser must be closed')
+  t.mock.timers.tick(3001)
+  await setImmediate()
+  assert.equal(fake.record.launched.length, 1, 'the cleanup timeout must not unlock a pending close')
+  closed.resolve()
+  assert.equal((await retry).ok, true)
+  assert.equal(fake.record.launched.length, 2)
+  assert.equal(tier.consecutiveOpenFailures, 0)
+  assert.equal(tier.activeRenders, 0)
+})
+
+test('dispose interrupts a retry and bounds its wait for an abandoned connection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const fake = fakeDriver({ beforeConnect() { entered.resolve(); return release.promise } })
+  const tier = new BrowserTier(ctx, Config({ browserEndpoint: 'http://browser.local:3000' }), {
+    driver: async () => fake.module,
+  })
+  const controller = new AbortController()
+  const first = openAndClose(tier, 'https://example.test/', controller.signal)
+  await entered.promise
+  controller.abort()
+  assert.equal((await first).ok, false)
+  const retry = openAndClose(tier)
+  await setImmediate()
+  const disposing = tier.dispose()
+  assert.equal((await retry).ok, false)
+  await setImmediate()
+  t.mock.timers.tick(3001)
+  await disposing
+  release.resolve()
+  await setImmediate()
+  assert.equal(fake.record.cdpCalls.length, 1)
+  assert.equal(fake.record.closed, 1)
+  assert.equal(tier.consecutiveOpenFailures, 0)
 })
 
 test('cancelling the first launch waiter does not abort the other open or count a failure', async t => {

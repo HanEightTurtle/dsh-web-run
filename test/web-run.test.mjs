@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import domino from '@mixmark-io/domino'
 import { Config, apply, WebRunRuntime } from '../index.js'
 import { BrowserTier } from '../lib/browser.js'
+import { snapshotControls } from '../lib/document.js'
 import { offlineBrowser } from './browser-sample.mjs'
 import { validateFetchDestination } from '../lib/policy.js'
 import { formatScrollPosition, readScrollPositionInPage, scrollPageInPage, selectOptionInPage } from '../lib/web-run.js'
@@ -927,12 +928,17 @@ test('open retains the document when the requested preview is past the end', asy
   assert.ok(docIdFrom(emptyAnchor))
 })
 
-test('model-filled placeholder arguments do not break actions', async t => {
+test('registered web_run accepts sparse and placeholder calls but rejects invalid integer types', async t => {
   const origin = await htmlFixture(t)
   const fake = liveBrowserFixture()
-  const runtime = new WebRunRuntime(ctx, localConfig({ maxDocuments: 20 }), { browser: fake.tier })
-  t.after(() => runtime.dispose())
-  // gpt-6.2-sol style: sends every optional schema field with zero/empty defaults.
+  t.mock.method(BrowserTier.prototype, 'openLive', fake.tier.openLive)
+  let tool
+  apply({
+    tools: { register(definition) { tool = definition } },
+    effect(factory) { t.after(factory().next().value) },
+  }, localConfig())
+  assert.deepEqual(tool.parameters.required, ['action'])
+  const call = args => tool.execute(args, {})
   const placeholders = {
     amount: 0,
     case_sensitive: false,
@@ -954,17 +960,11 @@ test('model-filled placeholder arguments do not break actions', async t => {
     text: '',
     url: '',
   }
-  const opened = await runtime.execute(undefined, {
-    ...placeholders,
-    action: 'open',
-    mode: 'http',
-    url: origin + '/article',
-    lineno: 1,
-  })
+  const opened = await call({ action: 'open', url: origin + '/article' })
   const id = docIdFrom(opened)
-  const outline = await runtime.execute(undefined, { ...placeholders, action: 'outline', doc_id: id })
+  const outline = await call({ ...placeholders, action: 'outline', doc_id: id })
   assert.match(outline, /Main title/)
-  const found = await runtime.execute(undefined, {
+  const found = await call({
     ...placeholders,
     action: 'find',
     doc_id: id,
@@ -972,18 +972,17 @@ test('model-filled placeholder arguments do not break actions', async t => {
     max_matches: 3,
   })
   assert.match(found, /Found 1 match/)
-  const range = await runtime.execute(undefined, {
-    ...placeholders,
-    action: 'read_range',
-    doc_id: id,
-    start: 1,
-    end: 8,
-  })
+  const read = { action: 'read_range', doc_id: id, end: 8 }
+  const range = await call(read)
   assert.match(range, /Read doc_id=d[0-9a-z]+-\d+ lines 1-8/)
-  const closed = await runtime.execute(undefined, { ...placeholders, action: 'close', doc_id: id })
+  assert.equal(await call({ ...placeholders, ...read, start: 0 }), range)
+  for (const start of ['1', null]) {
+    await assert.rejects(call({ ...read, start }), { name: 'ToolArgsError', message: /start.*integer/ })
+  }
+  const closed = await call({ ...placeholders, action: 'close', doc_id: id })
   assert.match(closed, /Closed doc_id=/)
 
-  const browserOpen = await runtime.execute(undefined, {
+  const browserOpen = await call({
     ...placeholders,
     action: 'open',
     mode: 'browser',
@@ -991,14 +990,14 @@ test('model-filled placeholder arguments do not break actions', async t => {
     lineno: 1,
   })
   const browserId = docIdFrom(browserOpen)
-  const clicked = await runtime.execute(undefined, {
+  const clicked = await call({
     ...placeholders,
     action: 'click',
     doc_id: browserId,
     label: 'Go',
   })
   assert.match(clicked, /Action click completed/)
-  const scrolled = await runtime.execute(undefined, {
+  const scrolled = await call({
     ...placeholders,
     action: 'scroll',
     doc_id: browserId,
@@ -1830,9 +1829,11 @@ test('select action chooses an option and reports selected text and focus change
       evaluate: async (fn, ...args) => {
         if (fn?.name === 'extractControlsInPage') {
           if (args[0]?.label) return { found: true }
+          const selection = args[0]?.selection
           return {
             title: 'Form',
             controls: [{ ref: 1, uid: 'c1', tag: 'select', label: 'Color', value: state.value, selected: state.selected }],
+            confirmed: selection?.value === state.value && selection.label === state.selected ? { ref: 1 } : undefined,
             focus: state.focused ? { ref: 1, tag: 'select', label: 'Color' } : undefined,
             readyState: 'complete',
             docToken: 'tok-form',
@@ -1852,6 +1853,7 @@ test('select action chooses an option and reports selected text and focus change
             if (arg === 'Blue' || arg === 'blue') return { ok: true, value: 'blue', label: 'Blue' }
             if (arg === 'Red' || arg === 'red') return { ok: true, value: 'red', label: 'Red' }
             if (arg === 'Disabled') return { ok: false, reason: 'option-disabled', value: 'disabled', label: 'Disabled' }
+            if (arg === 'Private') return { ok: false, reason: 'option-disabled', value: '/go#accessToken=TEST_MARKER', label: 'Private' }
             return {
               ok: false,
               reason: 'not-found',
@@ -1891,6 +1893,7 @@ test('select action chooses an option and reports selected text and focus change
   assert.match(selected, /Action select completed/)
   assert.match(selected, /Focus: \[1\] select "Color"/)
   assert.match(selected, /~ \[1\] select "Color" value="blue" selected="Blue"/)
+  assert.doesNotMatch(selected, /Selected:/)
   assert.deepEqual(selectedCalls.at(-1).option, { value: 'blue', label: 'Blue' })
 
   const selectedByLabel = await runtime.execute(undefined, { action: 'select', doc_id: id, label: 'Color', text: 'red' })
@@ -1898,6 +1901,10 @@ test('select action chooses an option and reports selected text and focus change
   assert.doesNotMatch(selectedByLabel, /Focus:/)
   assert.deepEqual(selectedCalls.at(-1).option, { value: 'red', label: 'Red' })
 
+  await assert.rejects(
+    runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Private' }),
+    /option "Private" \(value "\/go#accessToken=\[redacted\]"\) is disabled/,
+  )
   await assert.rejects(
     runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: 'Missing' }),
     /no option matches label or value "Missing"; available options: "Red" \(value "red"\), "Blue" \(value "blue"\), "Disabled" \(value "disabled"\) \[disabled\]/,
@@ -1907,10 +1914,60 @@ test('select action chooses an option and reports selected text and focus change
     /option "Disabled" \(value "disabled"\) is disabled; choose an enabled option/,
   )
   assert.equal(selectedCalls.length, 2)
+  state = { value: '/next?accessToken=VALUE_MARKER', selected: '/go#token=LABEL_MARKER' }
+  const outline = await runtime.execute(undefined, { action: 'outline', doc_id: id })
+  assert.doesNotMatch(outline, /MARKER/)
+  assert.match(outline, /value="\/next\?accessToken=\[redacted\]" selected="\/go#token=\[redacted\]"/)
   await assert.rejects(
     runtime.execute(undefined, { action: 'select', doc_id: id, ref: 1, text: '' }),
     /select requires a non-empty option label or value in text/,
   )
+})
+
+test('control names and URL credentials stay redacted across the value cut', async t => {
+  const url = 'https://192.0.2.1/form'
+  const opened = await offlineBrowser.openLive(url)
+  opened.session.page.evaluate(() => {
+    document.body.innerHTML = '<select aria-label="/city#token=NAME_MARKER" disabled><option>City</option></select>'
+    for (const at of [159, 160, 161]) {
+      const input = document.createElement('input')
+      input.value = '  ' + 'https://user:VALUE_MARKER'.padEnd(at, 'x') + '@example.test/'
+      document.body.appendChild(input)
+    }
+  })
+  const runtime = new WebRunRuntime(ctx, localConfig(), { browser: { openLive: () => opened } })
+  t.after(() => runtime.dispose())
+  const result = await runtime.execute(undefined, { action: 'open', mode: 'browser', url })
+  assert.doesNotMatch(result, /MARKER/)
+  assert.match(result, /select "\/city#token=\[redacted\]"/)
+  assert.match(result, /input value=".*\[redacted\]/)
+  await assert.rejects(runtime.execute(undefined, { action: 'click', doc_id: docIdFrom(result), label: '/city#token=NAME_MARKER' }),
+    /matching label "\/city#token=\[redacted\]" is disabled/)
+})
+
+test('selection confirmation requires the same connected node and a single matching option, even off-window', async () => {
+  const { session: { page } } = await offlineBrowser.openLive('https://192.0.2.1/form')
+  page.evaluate(() => {
+    document.body.innerHTML = '<button>First</button><select><option label="Blue" value="blue">Blue</option></select>'
+    const select = document.querySelector('select')
+    select.selectedOptions = [select.options[0]]
+  })
+  await snapshotControls(page, 1)
+  const choice = page.locator('select').evaluate(selectOptionInPage, 'Blue')
+  const check = async () => (await snapshotControls(page, 1, 0, choice)).confirmed
+  assert.ok(await check())
+  page.evaluate(() => { document.querySelector('select').selectedOptions.push({ value: 'red', label: 'Red' }) })
+  assert.equal(await check(), undefined)
+  page.evaluate(() => { document.querySelector('select').selectedOptions = [{ value: 'blue', label: 'Other' }] })
+  assert.equal(await check(), undefined)
+  page.evaluate(() => {
+    const select = document.querySelector('select')
+    select.selectedOptions = [select.options[0]]
+    const copy = select.cloneNode(true)
+    copy.selectedOptions = [copy.options[0]]
+    select.parentNode.replaceChild(copy, select)
+  })
+  assert.equal(await check(), undefined)
 })
 
 test('selectOptionInPage reports disabled options and disabled optgroups as option-disabled', () => {

@@ -5,8 +5,10 @@ Open **Plugins → Web run** to configure the browser backend and limits. DSH's
 overrides the `web-run` configuration. A home edit affects every profile using
 that override. The current row is complete: a save changes only the edited
 fields, preserves untouched raw `!!js` expressions and does not restore omitted
-fields from lower layers. After the plugin restarts, the form shows the running
-configuration, including changes from other pages, and clears prior test results.
+fields from lower layers. The form accepts literal values only. On save, the
+host validates the merged row with its expressions freshly evaluated. After
+the plugin restarts, the form shows the running configuration, including
+changes from other pages, and clears prior test results.
 
 The basic form shows browser source (`auto`, `local`, or `endpoint`), the **Use isolated
 anonymous context** toggle, the matching local executable path plus profile

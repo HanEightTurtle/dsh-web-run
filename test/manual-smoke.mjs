@@ -56,7 +56,9 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
         <button id="details" onclick="document.querySelector('h1').textContent='Below clicked'">Below</button>
         <button disabled><img alt="Save" src="data:,"></button><button>Save as copy</button>
         <label id="city">City<select aria-labelledby="city"><option value="">Pick</option>
-          <option value="sea">Seattle</option><option value="oak">Oakland</option></select></label>`)
+          <option value="sea">Seattle</option><option value="oak">Oakland</option></select></label>
+        <button disabled><span style="display:block">Save</span><span style="display:block">draft</span><span aria-hidden="true">*</span></button>
+        <button>Save draft and send</button>`)
     } else {
       response.writeHead(404).end()
     }
@@ -109,6 +111,7 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   const act = args => runtime.execute(undefined, { doc_id: interactiveId, ...args })
   assert.doesNotMatch(interactive, /\[\d+\] select /)
   await assert.rejects(act({ action: 'click', label: 'Save' }), /is disabled/)
+  await assert.rejects(act({ action: 'click', label: 'Save draft' }), /is disabled/)
   await assert.rejects(act({ action: 'select', label: 'Seattle', text: 'Oakland' }), /no visible select/)
   const page = runtime.anonymous.docs.get(interactiveId).live.page
   // Change the page at the two exact dispatch boundaries, without timing sleeps.
@@ -136,6 +139,36 @@ test('real browser renders asynchronous and short synchronous pages and proxies 
   assert.match(selected, /Selected: "Seattle" \(value "sea"\)/)
   assert.doesNotMatch(selected, /Controls: unchanged/)
   assert.equal(await page.locator('select').inputValue(), 'sea')
+  await page.evaluate(() => {
+    const select = document.querySelector('select')
+    select.onchange = () => { select.value = 'sea' }
+  })
+  const reverted = await act({ action: 'select', selector: 'select', text: 'Oakland' })
+  assert.equal(await page.locator('select').inputValue(), 'sea')
+  assert.match(reverted, /Selection not confirmed/)
+  assert.doesNotMatch(reverted, /Selected:|select completed/)
+  await page.evaluate(() => {
+    const select = document.querySelector('select')
+    select.onchange = null
+    select.add(new Option('Continue', '/next?accessToken=TEST_MARKER'))
+  })
+  const sensitive = await act({ action: 'select', label: 'City', text: 'Continue' })
+  assert.match(sensitive, /Selected: "Continue" .*accessToken=\[redacted\]/)
+  assert.doesNotMatch(sensitive, /TEST_MARKER/)
+  assert.equal(await page.locator('select').inputValue(), '/next?accessToken=TEST_MARKER')
+  const controls = await act({ action: 'outline', start: 6 })
+  assert.match(controls, /accessToken=\[redacted\]/)
+  assert.doesNotMatch(controls, /TEST_MARKER/)
+  const pick = await act({ action: 'select', ref: Number(/\[(\d+)\] select "City"/.exec(controls)[1]), text: 'Pick' })
+  assert.match(pick, /value="" selected="Pick"/)
+  assert.doesNotMatch(pick, /Selected:|not confirmed/)
+  await page.evaluate(() => {
+    const select = document.querySelector('select')
+    select.onchange = () => select.replaceWith(select.cloneNode(true))
+  })
+  const replaced = await act({ action: 'select', label: 'City', text: 'Oakland' })
+  assert.match(replaced, /Selection not confirmed/)
+  assert.doesNotMatch(replaced, /Selected:|select completed/)
   await assert.rejects(act({ action: 'click', ref: 5 }), /not attached|detached/i)
   assert.equal(await page.locator('h1').textContent(), 'Not clicked')
 

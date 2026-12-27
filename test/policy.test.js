@@ -148,6 +148,7 @@ test('redactDisplayUrl hides bracketed, camelCase, credential and fragment value
   assert.equal(redactDisplayUrl('https://x.test/?auth[token]=SECRET'), 'https://x.test/?auth[token]=[redacted]')
   assert.equal(redactDisplayUrl('https://x.test/?accessToken=SECRET'), 'https://x.test/?accessToken=[redacted]')
   assert.equal(redactDisplayUrl('https://alice:SECRET@x.test/path'), 'https://[redacted]@x.test/path')
+  assert.equal(redactDisplayUrl('  //alice:SECRET@x.test/'), '  //[redacted]@x.test/')
   assert.equal(redactDisplayUrl('https://x.test/#access_token=SECRET'), 'https://x.test/#access_token=[redacted]')
   assert.equal(redactDisplayUrl('https://x.test/?author=alice&q=hello'), 'https://x.test/?author=alice&q=hello')
 })
@@ -823,6 +824,15 @@ test('image names participate in exact matching without exposing hidden alternat
   document.getElementById('save').disabled = false
   assert.equal(inspect({ label: 'Save', action: 'click' }).id, 'save')
   assert.equal(inspect({ label: 'Edit profile', action: 'press' }), document.querySelector('a'))
+})
+
+test('filtered labels keep block boundaries without splitting inline words', () => {
+  const document = domino.createDocument('<button disabled>Sa<span>ve</span><span style="display:block">draft</span><span aria-hidden="true">*</span></button>'
+    + '<button>Save draft and send</button>')
+  const realm = createContext({ document, window: { getComputedStyle: element => element.style } })
+  const inspect = runInContext(`(${extractControlsInPage})`, realm)
+  assert.equal(inspect({ maxControls: 2, offset: 0 }).controls[0].label, 'Save draft')
+  assert.equal(inspect({ label: 'Save draft', action: 'click' }).reason, 'disabled')
 })
 
 test('snapshotControls pages by visible position and preserves off-window refs without trusting clones', async () => {

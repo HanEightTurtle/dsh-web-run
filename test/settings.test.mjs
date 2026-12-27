@@ -28,7 +28,8 @@ function tcpFixture(t, handler) {
 
 function settingsFixture(raw = {}, resolve = Config) {
   const options = { id: 'web-run', name: 'dsh-web-run' }
-  const fixture = { raw, inherited: {}, entry: { options, fiber: { effectiveConfig: resolve(raw) } } }
+  const activate = row => ({ options, fiber: { effectiveConfig: resolve(row), resolveConfig: resolve } })
+  const fixture = { raw, inherited: {}, entry: activate(raw) }
   const ctx = {
     inject(services, callback) {
       callback({
@@ -40,7 +41,7 @@ function settingsFixture(raw = {}, resolve = Config) {
           async edit(entry, change) {
             assert.equal(entry, fixture.entry)
             const next = change(structuredClone(fixture.raw), fixture.inherited)
-            fixture.entry = { options, fiber: { effectiveConfig: resolve(next) } }
+            fixture.entry = activate(next)
             fixture.raw = next
           },
         },
@@ -234,18 +235,44 @@ test('settings save returns the merged persisted config when another page saved 
 })
 
 test('settings save reports an unavailable reloaded config instead of echoing the draft', async () => {
-  const { handler } = settingsFixture({}, raw => raw.maxDocuments === 9 ? undefined : Config(raw))
+  const { handler, entry } = settingsFixture({}, raw => raw.maxDocuments === 9 ? undefined : Config(raw))
+  entry.fiber.resolveConfig = Config
   const saved = await handler('save', { config: { maxDocuments: 9 }, changes: ['maxDocuments'] }, undefined, owner)
   assert.equal(saved.error.code, 'no-entry')
 })
 
-test('endpoint saves check the current row and environment, not another tab’s stale draft', async t => {
+function clearEndpoint(t) {
   const original = process.env.DSH_BROWSER_ENDPOINT
   t.after(() => {
     if (original === undefined) delete process.env.DSH_BROWSER_ENDPOINT
     else process.env.DSH_BROWSER_ENDPOINT = original
   })
   delete process.env.DSH_BROWSER_ENDPOINT
+}
+
+for (const available of [true, false]) {
+  test(`endpoint saves re-evaluate an untouched !!js URL that ${available ? 'appeared' : 'disappeared'}`, async t => {
+    clearEndpoint(t)
+    const expression = { __jsExpr: 'process.env.BROWSER_URL ?? ""' }
+    const url = 'ws://browser.test/playwright'
+    let endpoint = available ? '' : url
+    const fixture = settingsFixture({ browserSource: 'local', browserEndpoint: expression }, raw =>
+      Config({ ...raw, browserEndpoint: raw.browserEndpoint?.__jsExpr ? endpoint : raw.browserEndpoint }))
+    const config = { ...fixture.entry.fiber.effectiveConfig, browserSource: 'endpoint' }
+    endpoint = available ? url : ''
+    const saved = await fixture.handler('save', { config, changes: ['browserSource'] }, undefined, owner)
+    assert.equal(saved.ok, available)
+    if (available) assert.equal(saved.value.config.browserEndpoint, url)
+    else {
+      assert.equal(saved.error.code, 'bad-request')
+      assert.match(saved.error.message, /requires browserEndpoint or DSH_BROWSER_ENDPOINT/)
+    }
+    assert.deepEqual(fixture.raw, { browserSource: available ? 'endpoint' : 'local', browserEndpoint: expression })
+  })
+}
+
+test('endpoint saves check the current row and environment, not another tab’s stale draft', async t => {
+  clearEndpoint(t)
   const fixture = settingsFixture()
   const save = (config, ...changes) => fixture.handler('save', { config, changes }, undefined, owner)
   const endpoint = 'ws://browser.test/playwright'
@@ -267,6 +294,18 @@ test('endpoint saves check the current row and environment, not another tab’s 
   const cleared = await save({ browserSource: 'local', browserEndpoint: '' }, 'browserEndpoint')
   assert.equal(cleared.error.code, 'bad-request')
   assert.deepEqual(fixture.raw, { browserSource: 'endpoint', maxDocuments: 3, browserEndpoint: endpoint })
+})
+
+test('settings save rejects RPC expression nodes before asking the Loader to resolve them', async t => {
+  const fixture = settingsFixture()
+  const resolve = t.mock.method(fixture.entry.fiber, 'resolveConfig')
+  const expression = { __jsExpr: '"ws://browser.test/playwright"' }
+  for (const config of [expression, { browserEndpoint: expression }, { connectOptions: { headers: [expression] } }]) {
+    const saved = await fixture.handler('save', { config, changes: Object.keys(config) }, undefined, owner)
+    assert.equal(saved.error?.code, 'bad-request')
+  }
+  assert.equal(resolve.mock.callCount(), 0)
+  assert.deepEqual(fixture.raw, {})
 })
 
 test('settings save rejects a missing changes list instead of literalizing the whole config', async () => {

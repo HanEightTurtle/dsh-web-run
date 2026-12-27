@@ -61,7 +61,9 @@ architecture level:
   reuse an open document.
 - Concurrent opens share one browser launch. Cancelling one waiter leaves the
   others connected. Only the last waiter can abandon a pending launch; that
-  cancellation does not count toward the connection-failure cooldown.
+  cancellation returns immediately and does not count toward the connection-failure
+  cooldown. A retry waits for the abandoned launch and its actual close before
+  starting another browser. The retry's own cancellation or deadline still applies.
 - The shared browser connection stays open while any live page exists. When no
   render or live page remains, `browserIdleTimeoutMs` (`0` disables) closes the
   connection, a plugin-created shared endpoint context,
